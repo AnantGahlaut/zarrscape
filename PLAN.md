@@ -1,4 +1,4 @@
-# zarrscape — plan (draft 2, 2026-10-19; name chosen: zarrscape)
+# zarrscape — plan (draft 3, 2026-10-21)
 
 **Goal:** `pip install zarrscape`, then three lines of Python put any gridded data (terrain, snow depth, radar,
 model output) on 3D terrain in a window, streaming only the tiles the camera needs. The same store and viewer work
@@ -11,6 +11,20 @@ Grand Mesa UAVSAR swath. This package turns them into one clean, documented libr
 How we work: this file lists every module and every public method with its signature and job. We fill them in
 together, one method at a time. Anant writes or reviews each one; nothing is "done" until it has a test and a
 docstring.
+
+---
+
+## 0. Who it is for, and what they do in the first five minutes
+
+| Person | What they have | What they do |
+| --- | --- | --- |
+| Snow / radar scientist (us, our lab) | GeoTIFFs, HDF5 archive, UAVSAR | build a store from a few files, open it, flip between dates |
+| Collaborator who doesn't code | a link | opens a web page, nothing to install |
+| Python user with xarray / Zarr data | a Dataset with a CRS | `zs.view(ds)` in a notebook |
+| Lab running a public site (the lab's own server) | big stores | `zs.publish(...)`, copy to S3, done |
+
+If a first-time user can't go from `pip install` to seeing their own GeoTIFF on terrain in under 5 minutes, the
+design has failed. Every tutorial is timed against that.
 
 ---
 
@@ -97,7 +111,7 @@ pair picker when a group has more than one.
 
 ### 1.6 The store format (written down, versioned)
 
-Plain Zarr v2, readable by any Zarr tool.
+Zarr v3 written through zarr-python (decided 2026-10-21; v2 stores, like the prototype's, can still be read).
 - Each layer is a group of levels: 0 = finest, then each next level 2 × 2 coarser.
 - Each level is int16 in 256 × 256 zlib chunks: value = stored × scale + offset; −32768 = no data. Empty chunks
   are not written.
@@ -253,3 +267,43 @@ zarrscape/
 `zarrscape` (import as `zarrscape`) says exactly what it is. Free on PyPI (checked 2026-10-18), as are
 `zarrscape`, `terradrape`, `geodrape` and `tilescape`. A shorter brand name (e.g. `terradrape`: draping data on
 terrain) can be decided later; the import name is the only thing that is hard to change after release.
+
+## 6. Decisions (hard to change after release)
+
+**Decided 2026-10-21 (Anant):** D1 = Zarr v3, with v2 read support. D2 = write through zarr-python. D3 = int16 + scale
+for every level, plus an optional full-precision float copy of level 0 (`keep_float=True`). D4-D7 = the
+recommendations below unless Anant changes them.
+
+| # | Question | Options | Recommendation |
+| --- | --- | --- | --- |
+| D1 | Zarr format version | v2 (prototype today) / **v3** (current standard since zarr-python 3, 2025; GeoZarr targets it) | v3, with v2 read support |
+| D2 | Write chunks ourselves or through zarr-python | own writer (no dependency, what we have) / zarr-python (remote stores like S3 for free, standard) | zarr-python as a dependency; our code only builds pyramids |
+| D3 | Stored values | int16 + scale (half the size, exact precision we choose, what the viewer needs) / float32 (no rounding, 2x size) | int16 + scale for every level; optional full-precision float copy of level 0 (`keep_float=True`) for analysis |
+| D4 | Viewer code | plain JavaScript modules, no build step / TypeScript + bundler | plain modules: the package ships them as-is, anyone can read and edit them |
+| D5 | Jupyter | iframe to the local server (works in local Jupyter) / anywidget (also Colab, VS Code, JupyterHub) | iframe in v0.1, anywidget in v0.2 |
+| D6 | Big layers | one texture per level (prototype; breaks around 16k x 16k cells) / paged textures | paged textures before v0.1 (Grand Mesa already needs them) |
+| D7 | Where docs live | GitHub Pages (MkDocs) / Read the Docs | GitHub Pages, same repo |
+
+## 7. Milestones and dates
+
+| Milestone | Contents | Target |
+| --- | --- | --- |
+| M1 core | grid, kinds, pyramid + tests | Oct 28 |
+| M2 store | Store create / add_layer / read / validate + tests; synthetic example | Nov 4 |
+| M3 first window | server, view(), viewer reads the new description; synthetic example opens | Nov 11 |
+| M4 real data | GeoTIFF + xarray readers; Grand Mesa swath rebuilt with the package | Nov 18 |
+| M5 viewer features | value readout, compare, 2D, exaggeration, paging | Nov 25 |
+| M6 docs + v0.1 | tutorials, format spec, API pages; GitHub public + PyPI (only with Anant's OK) | early Dec, before AGU (Dec 9) |
+
+The radar thread (UAVSAR correlation / fake pairs) runs alongside; if both can't fit, AGU work wins and M5-M6 move.
+
+## 8. How we work (Anant's decision, 2026-10-21)
+
+1. **Anant designs:** creates the files and their arrangement, decides where the docs go, writes the class
+   definitions, method signatures and docstrings saying exactly what each method must do.
+2. **Claude implements:** fills in each method body to match the docstring, plus a test for it. No changes to
+   Anant's signatures, docstrings or file layout without asking.
+3. Anant reviews; the method's status in section 3 changes to done when the test passes and Anant is happy.
+4. Each session ends with a local commit (pushing only when Anant decides).
+
+Sections 2 and 3 above are a suggestion for Anant to rearrange as he likes; his layout replaces them.
