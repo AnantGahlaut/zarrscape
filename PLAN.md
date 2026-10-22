@@ -270,7 +270,7 @@ terrain) can be decided later; the import name is the only thing that is hard to
 
 ## 6. Decisions (hard to change after release)
 
-**Decided 2026-10-21 (Anant):** D1 = Zarr v3, with v2 read support. D2 = write through zarr-python. D3 = int16 + scale
+**Decided 2026-10-21 (Anant):** D1 = Zarr v3, with v2 read support. D2 = zarr-python only as the local file writer (no zarr cloud / fsspec / S3 features at all: stores are plain files, hosted by Anant on his own AWS server with 1 TB). D3 = int16 + scale
 for every level, plus an optional full-precision float copy of level 0 (`keep_float=True`). D4-D7 = the
 recommendations below unless Anant changes them.
 
@@ -299,11 +299,14 @@ The radar thread (UAVSAR correlation / fake pairs) runs alongside; if both can't
 
 ## 8. How we work (Anant's decision, 2026-10-21)
 
-1. **Anant designs:** creates the files and their arrangement, decides where the docs go, writes the class
-   definitions, method signatures and docstrings saying exactly what each method must do.
-2. **Claude implements:** fills in each method body to match the docstring, plus a test for it. No changes to
-   Anant's signatures, docstrings or file layout without asking.
-3. Anant reviews; the method's status in section 3 changes to done when the test passes and Anant is happy.
-4. Each session ends with a local commit (pushing only when Anant decides).
+1. **Anant designs and does the hard thinking:** creates the files and their arrangement, decides where the docs
+   go, writes the class definitions, method signatures and rough docstrings saying what each method must do.
+2. **Claude implements the easy parts:** fills in each method body to match, plus a test for it, and rewrites the
+   rough docstring into a clean one. Anant's original docstring is kept right under it (marked `ORIGINAL (Anant):`)
+   until Anant has verified the method; only then is the original removed.
+3. No changes to Anant's signatures or file layout without asking. Where a docstring is ambiguous or a design choice
+   is needed, Claude asks instead of deciding.
+4. Anant reviews; the method's status in section 3 changes to done when the test passes and Anant is happy.
+5. Each session ends with a local commit (pushing only when Anant decides).
 
-Sections 2 and 3 above are a suggestion for Anant to rearrange as he likes; his layout replaces them.
+Sections 2 and 3 above were a first suggestion; Anant is doing the layout himself (skeleton cleared 2026-10-21).
