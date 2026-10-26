@@ -270,6 +270,8 @@ terrain) can be decided later; the import name is the only thing that is hard to
 
 ## 6. Decisions (hard to change after release)
 
+**Decided 2026-10-25 (Anant, Session 0):** `src/` layout; tools = pytest (tests), ruff (style + common mistakes), hatchling (build); Python >= 3.10.
+
 **Decided 2026-10-21 (Anant):** D1 = Zarr v3, with v2 read support. D2 = zarr-python only as the local file writer (no zarr cloud / fsspec / S3 features at all: stores are plain files, hosted by Anant on his own AWS server with 1 TB). D3 = int16 + scale
 for every level, plus an optional full-precision float copy of level 0 (`keep_float=True`). D4-D7 = the
 recommendations below unless Anant changes them.

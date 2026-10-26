@@ -17,6 +17,17 @@ geotiff = ["rasterio>=1.3"]
 xarray = ["xarray>=2023.1"]
 docs = ["mkdocs-material", "mkdocstrings[python]"]
 test = ["pytest>=7"]
+dev = ["pytest>=7", "ruff>=0.6"]
 
 [project.scripts]
 zarrscape = "zarrscape.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zarrscape"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
