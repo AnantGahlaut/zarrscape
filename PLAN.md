@@ -277,8 +277,9 @@ This replaces the mixed way of working agreed earlier the same day.
   tests and milestones M1–M5.
 - `PROGRESS.md`: what each agent built and tested, plus "Try it" commands. **This is where Anant checks in.**
 - `QUESTIONS.md`: decisions and OKs only Anant can give. Agents keep working on other things meanwhile.
-- Pushing, creating or publicising repos, and (Test)PyPI uploads happen only with Anant's OK. Commits are local and
-  carry no AI attribution.
+- The private repo `AnantGahlaut/zarrscape` is the home. GitHub Actions is the quality gate, and agents push to it
+  after each WP. Making it public, releases and (Test)PyPI uploads happen only with Anant's OK. Commits carry no AI
+  attribution.
 
 ---
 

@@ -118,12 +118,12 @@ when the precision would be worse than the kind's default, it warns once.
 
 ## B. Work packages
 
-Every WP's "done when" also includes: **`scripts/ci.py` passes in full, and the fresh reviewer's findings are
-fixed** (CLAUDE.md, quality gate). That isn't repeated below.
+Every WP's "done when" also includes: **the CI run for its last commit is green on every job, and the fresh
+reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated below.
 
 | WP | What | Depends on | Status |
 | --- | --- | --- | --- |
-| 0 | Project setup + the quality gate (scripts/ci.py, CI workflow, hook, coverage, mypy) | – | ⬜ |
+| 0 | Project setup + the quality gate (private GitHub repo, CI workflow, pre-commit, coverage, mypy) | – | ⬜ |
 | 1 | kinds.py + pyramid.py | 0 | ⬜ |
 | 2 | grid.py | 0 | ⬜ |
 | 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ⬜ |
@@ -146,24 +146,25 @@ fixed** (CLAUDE.md, quality gate). That isn't repeated below.
 
 ### WP0. Project setup + the quality gate (built first, so every later WP is held to it)
 - `pyproject.toml` (already: Python >= 3.12; numpy >= 2, zarr >= 3.4, rasterio >= 1.4, pyproj >= 3.6). Add:
-  - extra `dev` = pytest, pytest-cov, ruff, mypy, build, xarray;
+  - extra `dev` = pytest, pytest-cov, ruff, mypy, build, pre-commit, xarray;
   - package data so `src/zarrscape/viewer/**` ships in the wheel;
   - the `zarrscape` console script;
   - ruff rules (E, F, W, I, B, UP, SIM, D, T20, ERA, FIX, TD; line length 120);
   - mypy settings (strict for grid.py, store.py, pyramid.py);
   - pytest markers (`slow`) and coverage settings (`fail_under = 90`, branch coverage).
 - `src/zarrscape/__init__.py`: `__version__ = "0.1.0.dev0"`. Public names are added by their WPs.
-- `scripts/ci.py`: the quality gate in CLAUDE.md, steps 1–6, with a one-screen summary at the end and the exit code
-  0 only if everything passed. Flags: `--slow`, `--skip-package` (only for quick local loops; never for ✅).
-- `.github/workflows/ci.yml`: the same steps on Windows, Linux and macOS, Python 3.12 and 3.13. It sets up Node and
-  Chrome for the viewer checks. Written, not pushed.
-- `scripts/install_hooks.py`: installs a git pre-commit hook running ruff + `pytest -m "not slow" -x -q`.
+- `.github/workflows/ci.yml`: the jobs in CLAUDE.md (lint, types, tests on the 3 x 2 matrix, viewer, package,
+  slow on manual trigger). Standard actions only; Node and Chrome set up for the viewer checks; pip caching.
+- `.pre-commit-config.yaml` (ruff, ruff-format, fast pytest), installed with `pre-commit install`.
 - `tests/test_package.py`: imports zarrscape and checks `__version__`, so the gate has something real to run.
-- **Done when:** `scripts/ci.py` passes on the empty package, all 6 steps:
-  - the fresh-venv install works;
-  - coverage passes on the little code there is;
-  - ci.yml is valid YAML whose step list matches `scripts/ci.py` (a test parses both and compares);
-  - the pre-commit hook blocks a commit with a ruff error (tested in a temporary clone).
+- Create the private repo `AnantGahlaut/zarrscape` and push (CLAUDE.md, GitHub). Turn on branch protection only if
+  Anant asks.
+- **Done when:**
+  - the first CI run on GitHub is green on every job (link in PROGRESS.md), including the package job installing the
+    wheel into a fresh venv on Windows, Linux and macOS;
+  - a deliberately broken commit (a ruff error, on a throwaway branch) fails the lint job, and the branch is then
+    deleted;
+  - `pre-commit` blocks a local commit with a ruff error.
 
 ### WP1. kinds.py + pyramid.py
 - `kinds.py`: `KINDS`, `kind_info(kind)` (unknown kinds fall back to `continuous`), `pick_scale(values, kind)` (A4).
@@ -365,7 +366,7 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
 - **Do not** upload, push or create repos: add a QUESTIONS.md entry asking Anant for the OK and the account details.
 - **Done when:**
   - the fresh-venv test passes;
-  - `scripts/ci.py --slow` passes in full;
+  - the slow CI job (manual trigger) is green;
   - `src/` has no TODO, stubs or skipped tests;
   - RELEASING.md is written;
-  - once Anant OKs Q3, GitHub CI is green on all three systems and both Python versions.
+  - CI is green on every job for the release commit.

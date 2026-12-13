@@ -36,7 +36,7 @@ Read this first, then `PLAN.md` (the design and every decision) and `TASKS.md` (
 
 ## Forbidden without Anant's explicit OK (ask in QUESTIONS.md and wait)
 
-- `git push`, creating a GitHub repo or remote, making anything public.
+- Pushing anywhere except the private repo below; making any repo public; tags, GitHub releases.
 - Uploading to TestPyPI or PyPI.
 - Downloads over ~100 MB. Anything on shared computers or shared drives.
 - Editing files outside this repo. **Reading** these is fine:
@@ -44,6 +44,14 @@ Read this first, then `PLAN.md` (the design and every decision) and `TASKS.md` (
   - `<research repo>/ml/AGU/` (the AGU store builder and checks);
   - a local copy (the Banner prototype store).
 - Deleting anything you didn't create.
+
+## GitHub (Anant, 2026-12-13)
+
+- The repo is **`AnantGahlaut/zarrscape`, private**; WP0 creates it (`gh repo create AnantGahlaut/zarrscape
+  --private --source . --remote origin --push`).
+- **Standing permission:** push `main` to it after each WP commit (and after fixes), so CI runs.
+- **Still needs Anant's explicit OK each time:** making it public, tags or releases, TestPyPI or PyPI uploads,
+  adding collaborators, changing repo settings.
 
 ## Commits
 
@@ -64,27 +72,33 @@ Read this first, then `PLAN.md` (the design and every decision) and `TASKS.md` (
 
 ## Quality gate: no junk (Anant, 2026-12-13)
 
-**A WP is ✅ only when `.venv/Scripts/python.exe scripts/ci.py` passes in full** and its output summary is pasted
-into the PROGRESS.md entry. `scripts/ci.py` (made in WP0) runs locally exactly what the GitHub Actions workflow
-(`.github/workflows/ci.yml`) runs, in this order. It stops at the first failure.
+**The gate is GitHub Actions** (`.github/workflows/ci.yml`, written in WP0). There is no homemade CI script
+(Anant: "no need to reinvent the wheel"). **A WP is ✅ only when the CI run for its last commit is green on every
+job.** Watch it with `gh run watch`; debug with `gh run view --log-failed`. Paste the run URL and the job summary
+into the PROGRESS.md entry.
 
-1. **Style + mistakes:**
+The workflow's jobs, using standard actions only (actions/checkout, actions/setup-python, actions/setup-node,
+browser-actions/setup-chrome, and the like):
+1. **lint:**
    - `ruff check` with rules E, F, W, I, B, UP, SIM, D (docstrings on public code), T20 (no `print` in `src/`),
      ERA (no commented-out code), FIX/TD (no TODO / FIXME / XXX in `src/`);
    - `ruff format --check`.
-2. **Types:** `mypy src/zarrscape` (no errors; strict on `grid.py`, `store.py`, `pyramid.py`).
-3. **Python tests + coverage:**
-   - `pytest -m "not slow" --cov=zarrscape --cov-fail-under=90`;
-   - every public function and method must be exercised; the coverage report is listed per file.
-4. **JavaScript:** `node --check` on every file in `src/zarrscape/viewer/`, then every headless viewer check in
+2. **types:** `mypy src/zarrscape` (no errors; strict on `grid.py`, `store.py`, `pyramid.py`).
+3. **tests:**
+   - matrix Windows, Linux, macOS x Python 3.12, 3.13;
+   - `pytest -m "not slow" --cov=zarrscape --cov-fail-under=90`, coverage reported per file;
+   - every public function and method must be exercised.
+4. **viewer:** `node --check` on every file in `src/zarrscape/viewer/`, then every headless Chrome check in
    `tests/viewer/` against the synthetic store (and the giant test scene once WP5/WP7 exist).
-5. **Package:**
+5. **package:**
    - `python -m build` (wheel + sdist);
-   - install the wheel into a **fresh** temporary venv;
+   - install the wheel into a **fresh** venv on all three systems;
    - run `zarrscape demo --no-open` and `zarrscape validate` there;
    - check that the wheel contains the viewer files and no tests, data or stores.
-6. **Slow tests** (`pytest -m slow`, e.g. the 20 GB build): run with `scripts/ci.py --slow` at every milestone and
-   before release.
+6. **slow:** `pytest -m slow` (e.g. the 20 GB build); manual trigger (`workflow_dispatch`, `gh workflow run ci.yml
+   -f slow=true`) at every milestone and before release.
+
+While working, agents run the same tools directly (`pytest`, `ruff`, `mypy`) to iterate; the CI run decides.
 
 What counts as junk, and is never allowed:
 - **Tests that don't test.** Every test asserts specific values, shapes or behaviour, not just "it runs". Each
@@ -99,14 +113,12 @@ What counts as junk, and is never allowed:
 
 **Review before ✅:** when a WP's tests pass, a fresh reviewer with no memory of the work reviews the WP's diff for
 bugs, junk and gaps between the code and TASKS.md (the `code-review` skill at effort "high", or a reviewer
-sub-agent given only the diff, TASKS.md and CLAUDE.md). Fix every real finding, rerun `scripts/ci.py`, and note
-the review result in PROGRESS.md.
+sub-agent given only the diff, TASKS.md and CLAUDE.md). Fix every real finding, push, check that CI is green
+again, and note the review result in PROGRESS.md.
 
-**Local hook:** WP0 installs a git pre-commit hook that runs steps 1 and the fast part of 3, so junk can't even be
-committed. Never bypass it (`--no-verify` is forbidden).
-
-**GitHub CI:** the same workflow runs on Windows, Linux and macOS (Python 3.12 and 3.13) once the repo is on GitHub
-(QUESTIONS.md Q3). Until then `scripts/ci.py` is the gate, and it can only test Windows.
+**Local hook:** the standard `pre-commit` tool (`.pre-commit-config.yaml` with the ruff and ruff-format hooks,
+plus a local hook running `pytest -m "not slow" -x -q`), installed with `pre-commit install` in WP0. Never bypass
+it (`--no-verify` is forbidden).
 
 Other test rules:
 - Slow tests (> 30 s) are marked `@pytest.mark.slow`.

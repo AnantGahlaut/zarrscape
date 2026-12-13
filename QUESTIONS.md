@@ -21,7 +21,7 @@ Context: needed at WP12 / release.
 Options: A: AnantGahlaut/zarrscape · B: a CryoGARS organisation repo (ask the lab).
 Recommendation: ask the lab; A if there's no answer by Dec 22.
 Blocking: the release only.
-**Answer:**
+**Answer (2026-12-13):** A, `AnantGahlaut/zarrscape`, private until release.
 
 ## Q2 (2026-12-13, planning): PyPI account and publishing method (PLAN N3)
 Context: only Anant can create the PyPI and TestPyPI accounts, both with 2FA.
@@ -31,11 +31,12 @@ Blocking: the release only.
 **Answer:**
 
 ## Q3 (2026-12-13, planning): push to a private GitHub repo early, so CI runs on all three systems?
-Context: `scripts/ci.py` can only test Windows (this laptop). The GitHub workflow tests Windows, Linux and macOS with
+Context: a local check can only test Windows (this laptop). The GitHub workflow tests Windows, Linux and macOS with
 Python 3.12 and 3.13, but only once the code is on GitHub. Waiting until release means Linux and macOS problems show
 up at the last minute.
 Options: A: create a **private** repo at M1 (Dec ~18) and push after each WP, so CI runs on every push · B: wait
 until release (Linux and macOS are untested until then).
 Recommendation: A (private, so nothing is public until you decide). It needs Q1's answer (where the repo lives).
 Blocking: cross-platform testing only; everything else continues.
-**Answer:**
+**Answer (2026-12-13):** use GitHub's workflow as the gate (no local CI script). The repo is created in WP0, and
+agents have standing permission to push to it (private only; public, releases and PyPI still need an OK).
