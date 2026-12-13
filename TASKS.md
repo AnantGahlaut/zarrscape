@@ -118,9 +118,12 @@ when the precision would be worse than the kind's default, it warns once.
 
 ## B. Work packages
 
+Every WP's "done when" also includes: **`scripts/ci.py` passes in full, and the fresh reviewer's findings are
+fixed** (CLAUDE.md, quality gate). That isn't repeated below.
+
 | WP | What | Depends on | Status |
 | --- | --- | --- | --- |
-| 0 | Project setup | – | ⬜ |
+| 0 | Project setup + the quality gate (scripts/ci.py, CI workflow, hook, coverage, mypy) | – | ⬜ |
 | 1 | kinds.py + pyramid.py | 0 | ⬜ |
 | 2 | grid.py | 0 | ⬜ |
 | 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ⬜ |
@@ -134,25 +137,33 @@ when the precision would be worse than the kind's default, it warns once.
 | 9 | Banner rebuilt with the package (regression against the AGU demo) | 4, 8 | ⬜ |
 | **M3** | **check-in (Dec 23): Banner looks like the AGU demo; land cover works** | 8, 9 | |
 | 10 | publish.py + offline copy + cli.py | 8 | ⬜ |
-| 11 | README, docs/format.md, CHANGELOG, CI workflow file | 10 | ⬜ |
+| 11 | README, docs/format.md, CHANGELOG | 10 | ⬜ |
 | **M4** | **check-in: `zarrscape demo` and `publish` work; docs written** | 10, 11 | |
 | 12 | packaging: wheel, clean-venv install test, release instructions | 11 | ⬜ |
 | **M5** | **check-in: install from a built wheel works in a fresh venv; Anant OKs TestPyPI / GitHub / PyPI** | 12 | |
 
 ---
 
-### WP0. Project setup
+### WP0. Project setup + the quality gate (built first, so every later WP is held to it)
 - `pyproject.toml` (already: Python >= 3.12; numpy >= 2, zarr >= 3.4, rasterio >= 1.4, pyproj >= 3.6). Add:
-  - extras `dev` = pytest, ruff, build, xarray;
+  - extra `dev` = pytest, pytest-cov, ruff, mypy, build, xarray;
   - package data so `src/zarrscape/viewer/**` ships in the wheel;
-  - the `zarrscape` console script.
-- `src/zarrscape/__init__.py`: `__version__ = "0.1.0.dev0"`, imports `Grid`, `Store`, `view`, `publish` (stubs
-  are fine until their WPs).
-- `tests/` with a trivial import test; pytest marker `slow` registered.
-- **Done when:**
-  - `.venv/Scripts/python.exe -m pip install -e ".[dev]"` works;
-  - `pytest`, `ruff check` and `ruff format --check` pass;
-  - `python -m build` makes a wheel that contains `zarrscape/viewer/`, even as an empty placeholder file.
+  - the `zarrscape` console script;
+  - ruff rules (E, F, W, I, B, UP, SIM, D, T20, ERA, FIX, TD; line length 120);
+  - mypy settings (strict for grid.py, store.py, pyramid.py);
+  - pytest markers (`slow`) and coverage settings (`fail_under = 90`, branch coverage).
+- `src/zarrscape/__init__.py`: `__version__ = "0.1.0.dev0"`. Public names are added by their WPs.
+- `scripts/ci.py`: the quality gate in CLAUDE.md, steps 1–6, with a one-screen summary at the end and the exit code
+  0 only if everything passed. Flags: `--slow`, `--skip-package` (only for quick local loops; never for ✅).
+- `.github/workflows/ci.yml`: the same steps on Windows, Linux and macOS, Python 3.12 and 3.13. It sets up Node and
+  Chrome for the viewer checks. Written, not pushed.
+- `scripts/install_hooks.py`: installs a git pre-commit hook running ruff + `pytest -m "not slow" -x -q`.
+- `tests/test_package.py`: imports zarrscape and checks `__version__`, so the gate has something real to run.
+- **Done when:** `scripts/ci.py` passes on the empty package, all 6 steps:
+  - the fresh-venv install works;
+  - coverage passes on the little code there is;
+  - ci.yml is valid YAML whose step list matches `scripts/ci.py` (a test parses both and compares);
+  - the pre-commit hook blocks a commit with a ruff error (tested in a temporary clone).
 
 ### WP1. kinds.py + pyramid.py
 - `kinds.py`: `KINDS`, `kind_info(kind)` (unknown kinds fall back to `continuous`), `pick_scale(values, kind)` (A4).
@@ -340,10 +351,9 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
   placeholder (Anant adds the image), links.
 - `docs/format.md`: the store format, A3 plus everything needed to read a store without zarrscape.
 - `CHANGELOG.md`.
-- `.github/workflows/ci.yml`: pytest + ruff on Windows, Linux and macOS, Python 3.12 and 3.13, plus building the
-  wheel. The file is written but not pushed.
 - **Done when:** the README example runs as a test (doctest or a script test); the format doc is complete enough
-  that a test reads a tile using only its instructions (reuse the WP3 test).
+  that a test reads a tile using only its instructions (reuse the WP3 test); every public function has a docstring
+  with an example, and the examples run (pytest `--doctest-modules`).
 
 ### WP12. Packaging + release preparation
 - `python -m build` → wheel + sdist. Install the wheel into a **fresh** temp venv (Python 3.12). Then:
@@ -353,4 +363,9 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
 - Write `RELEASING.md`: the exact steps for TestPyPI and then PyPI (trusted publishing from GitHub Actions or an
   API token), the GitHub repo creation, and the version bump.
 - **Do not** upload, push or create repos: add a QUESTIONS.md entry asking Anant for the OK and the account details.
-- **Done when:** the fresh-venv test passes and RELEASING.md is written.
+- **Done when:**
+  - the fresh-venv test passes;
+  - `scripts/ci.py --slow` passes in full;
+  - `src/` has no TODO, stubs or skipped tests;
+  - RELEASING.md is written;
+  - once Anant OKs Q3, GitHub CI is green on all three systems and both Python versions.

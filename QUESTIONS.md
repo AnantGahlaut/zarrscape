@@ -29,3 +29,13 @@ Options: A: trusted publishing from GitHub Actions (no token on the laptop) · B
 Recommendation: A (it needs the GitHub repo from Q1 first).
 Blocking: the release only.
 **Answer:**
+
+## Q3 (2026-12-13, planning): push to a private GitHub repo early, so CI runs on all three systems?
+Context: `scripts/ci.py` can only test Windows (this laptop). The GitHub workflow tests Windows, Linux and macOS with
+Python 3.12 and 3.13, but only once the code is on GitHub. Waiting until release means Linux and macOS problems show
+up at the last minute.
+Options: A: create a **private** repo at M1 (Dec ~18) and push after each WP, so CI runs on every push · B: wait
+until release (Linux and macOS are untested until then).
+Recommendation: A (private, so nothing is public until you decide). It needs Q1's answer (where the repo lives).
+Blocking: cross-platform testing only; everything else continues.
+**Answer:**

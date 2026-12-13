@@ -62,12 +62,56 @@ Read this first, then `PLAN.md` (the design and every decision) and `TASKS.md` (
 - Type hints on public functions. `ruff check` and `ruff format --check` must pass (line length 120).
 - JavaScript: plain ES modules in `src/zarrscape/viewer/`, no build step, no npm dependencies, same naming style.
 
-## Testing
+## Quality gate: no junk (Anant, 2026-12-13)
 
-- `.venv/Scripts/python.exe -m pytest` must pass before a WP is ✅. Slow tests (> 30 s) are marked
-  `@pytest.mark.slow` and run with `-m slow`.
-- Viewer checks: `node tests/viewer/<check>.js`. They pass/fail on numbers (pixel statistics, frame times, tile
-  counts, console errors), never on someone looking at a screenshot.
+**A WP is ✅ only when `.venv/Scripts/python.exe scripts/ci.py` passes in full** and its output summary is pasted
+into the PROGRESS.md entry. `scripts/ci.py` (made in WP0) runs locally exactly what the GitHub Actions workflow
+(`.github/workflows/ci.yml`) runs, in this order. It stops at the first failure.
+
+1. **Style + mistakes:**
+   - `ruff check` with rules E, F, W, I, B, UP, SIM, D (docstrings on public code), T20 (no `print` in `src/`),
+     ERA (no commented-out code), FIX/TD (no TODO / FIXME / XXX in `src/`);
+   - `ruff format --check`.
+2. **Types:** `mypy src/zarrscape` (no errors; strict on `grid.py`, `store.py`, `pyramid.py`).
+3. **Python tests + coverage:**
+   - `pytest -m "not slow" --cov=zarrscape --cov-fail-under=90`;
+   - every public function and method must be exercised; the coverage report is listed per file.
+4. **JavaScript:** `node --check` on every file in `src/zarrscape/viewer/`, then every headless viewer check in
+   `tests/viewer/` against the synthetic store (and the giant test scene once WP5/WP7 exist).
+5. **Package:**
+   - `python -m build` (wheel + sdist);
+   - install the wheel into a **fresh** temporary venv;
+   - run `zarrscape demo --no-open` and `zarrscape validate` there;
+   - check that the wheel contains the viewer files and no tests, data or stores.
+6. **Slow tests** (`pytest -m slow`, e.g. the 20 GB build): run with `scripts/ci.py --slow` at every milestone and
+   before release.
+
+What counts as junk, and is never allowed:
+- **Tests that don't test.** Every test asserts specific values, shapes or behaviour, not just "it runs". Each
+  "done when" item in TASKS.md maps to a named test, and the PROGRESS.md entry lists those names.
+- **No placeholders.** No stub functions, `pass` bodies, `NotImplementedError` or skipped tests left in a finished
+  WP. Skips are allowed only for a missing optional tool, with a reason.
+- **No dead code.** No unused files, functions, imports or parameters; no debugging output; no copy-pasted
+  duplicate logic (factor it out).
+- **No silent failures.** No bare `except:` and no swallowed errors. Errors tell the user what went wrong and how to
+  fix it, and each such message has a test.
+- **Docs match the code.** README examples run as tests; docstring examples are correct.
+
+**Review before ✅:** when a WP's tests pass, a fresh reviewer with no memory of the work reviews the WP's diff for
+bugs, junk and gaps between the code and TASKS.md (the `code-review` skill at effort "high", or a reviewer
+sub-agent given only the diff, TASKS.md and CLAUDE.md). Fix every real finding, rerun `scripts/ci.py`, and note
+the review result in PROGRESS.md.
+
+**Local hook:** WP0 installs a git pre-commit hook that runs steps 1 and the fast part of 3, so junk can't even be
+committed. Never bypass it (`--no-verify` is forbidden).
+
+**GitHub CI:** the same workflow runs on Windows, Linux and macOS (Python 3.12 and 3.13) once the repo is on GitHub
+(QUESTIONS.md Q3). Until then `scripts/ci.py` is the gate, and it can only test Windows.
+
+Other test rules:
+- Slow tests (> 30 s) are marked `@pytest.mark.slow`.
+- Viewer checks pass or fail on numbers (pixel statistics, frame times, tile counts, console errors), never on
+  someone looking at a screenshot.
 - Every store the code writes must open with plain zarr-python (`zarr.open_group`) in a test.
 
 ## Reporting (PROGRESS.md)
