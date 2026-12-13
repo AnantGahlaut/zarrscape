@@ -1,0 +1,356 @@
+# zarrscape v0.1: work packages for agents
+
+The design and the reasons are in `PLAN.md`; the rules are in `CLAUDE.md`. This file says **what to build, in
+what order, and how to know it's done**. Status: ⬜ not started · 🟨 in progress (date) · ✅ done (date) · ⛔ blocked
+(see QUESTIONS.md).
+
+Target: v0.1.0 ready to release around **Jan 3, 2027**. Anant checks in at the milestones (M1–M5).
+
+---
+
+## A. Interfaces (fixed: every WP builds against these)
+
+If a WP finds one of these unworkable, write it in QUESTIONS.md. Don't change it quietly: other WPs depend on it.
+
+### A1. `zarrscape.Grid` (`src/zarrscape/grid.py`)
+
+```python
+@dataclass(frozen=True)
+class Grid:
+    crs: pyproj.CRS                                   # constructor also accepts an EPSG int, "EPSG:32611" or WKT
+    transform: tuple[float, float, float, float, float, float]   # affine (a, b, c, d, e, f), rasterio order; no rotation
+    shape: tuple[int, int]                            # (rows, cols)
+
+    @classmethod
+    def from_raster(cls, path: str | Path, band: int = 1) -> "Grid"
+    @classmethod
+    def from_bounds(cls, crs, bounds: tuple[float, float, float, float], cell: float) -> "Grid"   # corners snapped to cell
+    @staticmethod
+    def utm_crs(lon: float, lat: float) -> pyproj.CRS                     # the local UTM zone (north or south)
+    cell: tuple[float, float]                         # property: (dx, dy) in CRS units, both positive
+    bounds: tuple[float, float, float, float]         # property: (xmin, ymin, xmax, ymax)
+    def scaled(self, factor: int | Fraction) -> "Grid"    # same origin; cell x factor (factor 2 = coarser, 1/2 = finer)
+    def level(self, n: int) -> "Grid"                 # scaled(2 ** n)
+    def aligned(self, other: "Grid") -> bool          # same CRS + origin, and cell ratio an integer or 1/integer
+    def to_xy(self, rows, cols) -> tuple[np.ndarray, np.ndarray]          # cell centres
+    def to_rowcol(self, x, y) -> tuple[np.ndarray, np.ndarray]
+    def to_json(self) -> dict                         # {"crs_wkt", "epsg" (or None), "transform", "shape"}
+    @classmethod
+    def from_json(cls, d: dict) -> "Grid"
+```
+
+### A2. `zarrscape.Store` (`src/zarrscape/store.py`): see PLAN.md section 1b for what each choice means
+
+```python
+class Store:
+    @classmethod
+    def create(cls, path, base, *, base_kind="terrain", crs="auto", resolution="native", bounds=None,
+               resampling="auto", band=1, nodata="file", units="file", vertical_units="file", scale=1.0, offset=0.0,
+               title=None, overwrite=False, workers=None) -> "Store"
+        # base: a path / URL GDAL can open, or (array, Grid). Writes the base as a layer named "base" and,
+        # when base_kind == "terrain", sets it as the ground.
+    @classmethod
+    def open(cls, path) -> "Store"
+    def add_layer(self, key, source, *, kind="continuous", resolution="base", resampling="auto", coarsen="auto",
+                  levels="auto", classes=None, colormap=None, range=None, date=None, band=1, nodata="file",
+                  units="file", scale=1.0, offset=0.0, transform=None, label=None, workers=None, resume=True) -> None
+    def set_ground(self, key) -> None
+    def rebuild(self, *, resolution=None, workers=None) -> None       # every layer from its recipe
+    def rebuild_layer(self, key, **changes) -> None                   # one layer, with changed choices
+    def remove_layer(self, key) -> None
+    def describe(self) -> str                                         # readable table
+    def read(self, key, level=0, window=None) -> np.ndarray            # float32, NaN = no data
+    def validate(self) -> list[str]                                   # problems found (empty list = valid)
+    # properties: path, grid (the base grid), ground, layers (list of layer dicts as in A3), build
+```
+- `resolution`: `"native"`, `"base"`, metres (float), or a string factor (`"2x"` = coarser, `"1/2"` = finer).
+- `resampling`: `"auto"` or any `rasterio.enums.Resampling` name.
+- `coarsen`: `"auto"`, `"mean"`, `"median"`, `"min"`, `"max"`, `"mode"`, `"nearest"`, `"phase-mean"`.
+- Several layers with the **same key and different dates** are stored as `key@YYYY-MM-DD` and grouped by the viewer.
+- A `transform` callable is not saved: its recipe records `"transform": "python callable (not saved)"`, and
+  `rebuild` needs it passed again.
+
+### A3. `zarrscape.json` (the viewer's one description file, in the store root)
+
+```json
+{
+  "zarrscape_format": "0.1",
+  "build": "20261214-101500",
+  "title": "My site",
+  "crs": {"epsg": 32611, "wkt": "PROJCRS[...]"},
+  "base": {"transform": [3.0, 0, 637332.5, 0, -3.0, 4911543.0], "shape": [5515, 5059]},
+  "ground": "base",
+  "layers": [
+    {
+      "key": "base", "kind": "terrain", "label": "Elevation", "units": "m", "date": null,
+      "scale_factor": 0.1, "add_offset": 2285.0, "colormap": "terrain", "range": [1830.0, 2673.8],
+      "stats": {"p2": 1830.0, "p98": 2673.8, "min": 1616.2, "max": 2833.3, "valid_fraction": 0.67},
+      "classes": null,
+      "recipe": {"source": "dem.tif", "band": 1, "crs": "auto -> EPSG:32611", "resolution": "native",
+                 "resampling": "bilinear", "coarsen": "mean", "nodata": -9999, "scale": 1.0, "offset": 0.0},
+      "levels": [{"path": "base/0", "cell": 3.0, "shape": [5515, 5059]},
+                 {"path": "base/1", "cell": 6.0, "shape": [2758, 2530]}]
+    }
+  ]
+}
+```
+- `classes` (categorical only): `[{"value": 41, "name": "Deciduous forest", "color": "#68ab5f"}, ...]`.
+- Every array has the same origin as the base grid. Tile size 256 x 256, shard 64 x 64 tiles (16,384 cells),
+  shard key `"<path>/c/<shard_row>/<shard_col>"`, sharding index at the end (`offset`, `nbytes` as uint64 per tile,
+  C order, then 4 bytes crc32c). An empty tile has both = 2^64 - 1. A missing shard file = no data.
+
+### A4. The kinds table (`src/zarrscape/kinds.py`)
+
+`KINDS[kind] = {"coarsen": ..., "resampling_up": ..., "resampling_down": ..., "colormap": ..., "units": ...,
+"scale": ...}` for:
+- `terrain` (mean, bilinear, average, terrain, m, 0.1);
+- `continuous` (mean, bilinear, average, viridis, None, auto);
+- `difference` (mean, bilinear, average, diverging centred on 0, None, auto);
+- `coherence` (mean, bilinear, average, greys 0–1, None, 0.0001);
+- `fraction` (mean, bilinear, average, greens 0–1, None, 0.0001);
+- `phase` (phase-mean, bilinear, average, cyclic, rad, 0.0001);
+- `categorical` (mode, nearest, mode, classes, None, 1).
+
+`pick_scale(values, kind)` picks an int16 scale and offset that fit the data's range with the best precision;
+when the precision would be worse than the kind's default, it warns once.
+
+---
+
+## B. Work packages
+
+| WP | What | Depends on | Status |
+| --- | --- | --- | --- |
+| 0 | Project setup | – | ⬜ |
+| 1 | kinds.py + pyramid.py | 0 | ⬜ |
+| 2 | grid.py | 0 | ⬜ |
+| 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ⬜ |
+| 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | ⬜ |
+| 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | ⬜ |
+| **M1** | **check-in: a DEM in degrees + a 30 m layer → a valid store; a 20 GB store builds with small memory** | 4, 5 | |
+| 6 | server.py + view.py: local server with ranges, app window / tab / Jupyter | 3 | ⬜ |
+| 7 | viewer engine: per-tile detail, tile cache, precision, sharded reader | 5, 6 | ⬜ |
+| **M2** | **check-in: `zs.view()` opens a window; the 1,000 km / 1 cm scene zooms smoothly** | 6, 7 | |
+| 8 | viewer interface: menu from kinds, legends, categorical, dates, split view, forced resolution, exaggeration | 7 | ⬜ |
+| 9 | Banner rebuilt with the package (regression against the AGU demo) | 4, 8 | ⬜ |
+| **M3** | **check-in (Dec 23): Banner looks like the AGU demo; land cover works** | 8, 9 | |
+| 10 | publish.py + offline copy + cli.py | 8 | ⬜ |
+| 11 | README, docs/format.md, CHANGELOG, CI workflow file | 10 | ⬜ |
+| **M4** | **check-in: `zarrscape demo` and `publish` work; docs written** | 10, 11 | |
+| 12 | packaging: wheel, clean-venv install test, release instructions | 11 | ⬜ |
+| **M5** | **check-in: install from a built wheel works in a fresh venv; Anant OKs TestPyPI / GitHub / PyPI** | 12 | |
+
+---
+
+### WP0. Project setup
+- `pyproject.toml` (already: Python >= 3.12; numpy >= 2, zarr >= 3.4, rasterio >= 1.4, pyproj >= 3.6). Add:
+  - extras `dev` = pytest, ruff, build, xarray;
+  - package data so `src/zarrscape/viewer/**` ships in the wheel;
+  - the `zarrscape` console script.
+- `src/zarrscape/__init__.py`: `__version__ = "0.1.0.dev0"`, imports `Grid`, `Store`, `view`, `publish` (stubs
+  are fine until their WPs).
+- `tests/` with a trivial import test; pytest marker `slow` registered.
+- **Done when:**
+  - `.venv/Scripts/python.exe -m pip install -e ".[dev]"` works;
+  - `pytest`, `ruff check` and `ruff format --check` pass;
+  - `python -m build` makes a wheel that contains `zarrscape/viewer/`, even as an empty placeholder file.
+
+### WP1. kinds.py + pyramid.py
+- `kinds.py`: `KINDS`, `kind_info(kind)` (unknown kinds fall back to `continuous`), `pick_scale(values, kind)` (A4).
+- `pyramid.py`:
+  - `coarsen(block, how)`: 2 x 2 → 1, ignoring NaN, for every `coarsen` method in A2. Phase-mean = the angle of the
+    mean of exp(i·phase). Mode on integers.
+  - `pack(values, scale, offset)` and `unpack(...)`: float → int16 with -32768 = no data; -32767 is never written.
+  - `stats(values)`: p2, p98, min, max, valid_fraction.
+  - Coarsening must work **block-wise**: a function that turns one finer shard-sized block (16,384² or smaller at
+    the edges) into its quarter of the coarser level. The builder (WP3–4) never needs a whole level in memory.
+- **Done when:** tests cover every method with NaN and all-NaN blocks, odd edge sizes, pack/unpack round trips at
+  the chosen precision, and block-wise coarsening equal to whole-array coarsening on a 3,000 x 2,500 array.
+
+### WP2. grid.py
+- Everything in A1.
+- `utm_crs` handles both hemispheres. `aligned` tolerates floating-point noise (1e-6 of a cell).
+- **Done when:** tests check `from_raster` on a small GeoTIFF written in the test (rasterio), `from_bounds`
+  snapping, `scaled` by 2 and 1/2, `aligned` true/false cases, and `to_xy` / `to_rowcol` round trips.
+
+### WP3. Store core
+- `Store.create` with `base=(array, grid)` (files come in WP4), `add_layer` from arrays already on the grid (or on
+  `grid.scaled(k)`), `set_ground`, `remove_layer`, `describe`, `read`, `validate`, `open`.
+- Writes Zarr v3 through zarr-python:
+  - int16 arrays with `chunks=(256, 256)`, `shards=(16384, 16384)`, gzip, crc32c index at the end;
+  - `dimension_names` `["y", "x"]`; `scale_factor`, `add_offset` and the cell size in each array's attributes.
+- Writes and keeps up to date `zarrscape.json` (A3), plus zarr-python's consolidated metadata. Every write gets a
+  new `build` (`YYYYMMDD-HHMMSS`).
+- Pyramid levels: down until the whole level fits in one 256 x 256 tile, or the explicit `levels` list.
+- `validate()`:
+  - every level in zarrscape.json exists with the listed shape;
+  - every array aligns with the base;
+  - the ground is a terrain layer (or null);
+  - a random sample of shards has valid sharding indexes.
+- **Done when:**
+  - tests write a store, reopen it, `read()` returns the input within the int16 precision, and `validate()` is
+    empty;
+  - plain `zarr.open_group(path)` reads every level;
+  - `xarray.open_zarr(path, group="base/0")` works;
+  - a test reads one tile's bytes straight from a shard file using only the A3 rules (offset, nbytes, gzip),
+    which is the way the viewer will.
+
+### WP4. readers.py (any GDAL file onto the base)
+- `Store.create(path, "dem.tif", ...)` and `add_layer(key, "file.tif" or URL, ...)` with every choice in A2:
+  - CRS `"auto"` → `Grid.utm_crs(...)` of the file's centre when the file is in degrees, else the file's own;
+  - resolution, bounds, band, nodata, units;
+  - vertical feet → metres for terrain;
+  - scale, offset, transform;
+  - resampling through `rasterio.warp.reproject` with the chosen method (`"auto"` = up/down rule from A4).
+- **Block-wise:** work one output shard (16,384²) at a time with `rasterio.windows`; memory stays under ~2 GB
+  whatever the input size.
+- **Parallel:** `workers=` processes (default: CPU count - 1), one shard each.
+- **Resumable:** a shard written completely is skipped on a rerun (`resume=True`). A crash mid-shard must not leave
+  a shard that looks complete; write to a temp name, then rename.
+- Categorical files: read the GDAL colour table and category names when present into `classes`.
+- Records the recipe in zarrscape.json; `rebuild` / `rebuild_layer` re-run recipes.
+- **Done when:** tests cover:
+  - a small DEM in EPSG:4326 → auto UTM, with sensible cells;
+  - a 30 m layer onto a 10 m base (bilinear) and a 10 m layer onto a 30 m base (average);
+  - a categorical GeoTIFF with a colour table → classes;
+  - feet → metres;
+  - a resume after a killed build gives a store identical to an uninterrupted one;
+  - a **slow test**: a ~20 GB synthetic GeoTIFF (made by a test helper, e.g. a VRT or a windowed write) builds
+    with peak memory under 2 GB (measure it), and the time is reported in PROGRESS.md.
+
+### WP5. examples.py
+- `zarrscape.examples.synthetic(path)`: a ~4 km x 4 km site at 2 m:
+  - terrain from a few Gaussian hills plus noise;
+  - "snow depth" depending on elevation and aspect, with a "model" and its difference;
+  - a categorical land-cover layer with 5 classes;
+  - the same snow layer on 3 dates.
+  - It builds in under 30 s and stays under ~50 MB.
+- `zarrscape.examples.giant_scene_server(port)`: a test-only HTTP server that **makes tiles on the fly** for a
+  1,000 km x 1,000 km scene at 1 cm (19+ levels). It produces procedural terrain and colours from tile coordinates,
+  in the exact store format (zarrscape.json + sharding indexes + gzip tiles answered through range requests).
+  Nothing is stored on disk. It's used by WP7's checks.
+- **Done when:** the synthetic store validates; the giant server answers zarrscape.json and random tiles at levels
+  0, 10 and 19 in under 50 ms each; both are covered by tests.
+
+### WP6. server.py + view.py
+- `serve(path, port=None) -> url`: a threaded local HTTP server for one store plus the packaged viewer. It
+  supports:
+  - range requests (206, `Content-Range`, `Accept-Ranges`);
+  - correct content types and CORS;
+  - quiet logs, and port 0 → a free port.
+- `zs.view(store_or_path_or_url, *, window="app", inline=False, port=None, block=None)`:
+  - `"app"` opens Edge or Chrome with `--app=<url>`, looking in standard install paths on Windows, macOS and Linux;
+  - otherwise it falls back to `webbrowser.open` (a tab); `window="tab"` forces a tab;
+  - `inline=True` returns an IPython IFrame;
+  - `block=None` means block (Ctrl+C to stop) in scripts and return at once in interactive sessions or Jupyter.
+- **Done when:**
+  - tests cover range requests (first bytes, a middle range, the suffix "last N bytes", 416 when out of range);
+  - the server serves the viewer files from the installed package;
+  - `view(..., window="tab")` calls `webbrowser.open` (mocked); finding the app browser is tested with mocked paths.
+
+### WP7. Viewer engine (`src/zarrscape/viewer/`, the heart of v0)
+Reference for camera, touch, shaders, mesh building and the time-budgeted mesh work:
+`<research repo>/results/snow_depth_agu2026_site/index.html`. Reuse its ideas, but the engine is new.
+- **Reads** zarrscape.json; tiles through the sharded reader:
+  - fetch each shard's index once with a suffix range request, keep it in an LRU cache;
+  - then range-request the tile bytes, decode with `DecompressionStream("gzip")`, and turn them into int16;
+  - every request carries `?v=<build>`.
+- **Per-tile detail (quadtree):**
+  - start from the coarsest level and split a tile into its 4 children while its screen-space size is too big;
+  - each drawn tile uses the same level for its colours and its 3D ground (built from the ground layer's tile at
+    that level), so terrain always matches the colours;
+  - while a child loads, its parent stays drawn.
+- **Tile cache:** a fixed pool of tile slots (a `TEXTURE_2D_ARRAY` of 256 x 256 R16I, default 512 slots), oldest
+  reused first; meshes are recycled the same way. GPU memory stays flat however big the store is.
+- **Precision:**
+  - mesh vertices are relative to each tile's origin;
+  - the camera-relative offset is computed in double precision (JavaScript numbers) per tile;
+  - near and far planes follow the camera height (or a logarithmic depth), so cm detail and a 1,000 km horizon
+    both work.
+- **Smoothness:** at most ~8 ms of mesh building per frame (the AGU fix), fewer pixels while moving, and an fps
+  counter.
+- **Forced resolution:**
+  - estimate the tiles needed for the current view at the forced cell size and show it ("needs 39,000 tiles ≈
+    5 GB");
+  - draw the nearest N (the cache size) at that size and the rest coarser;
+  - a setting raises N.
+- Touch (one finger turns, two fingers move / pinch / twist), mouse, keyboard; the starting view centred on the data.
+- **Done when** a headless check (`tests/viewer/check_engine.js`, Chrome) against `giant_scene_server` passes:
+  - from the whole 1,000 km view, zoom smoothly (scripted camera path) to 1 cm cells: at the end the drawn level
+    is the finest;
+  - no frame over 100 ms after the first second;
+  - texture slots never exceed the pool;
+  - no console errors.
+  - A precision probe: two adjacent 1 cm cells at the far corner of the scene project at least 1 pixel apart and
+    don't jitter between frames.
+  - The same check on the synthetic store also passes.
+
+### WP8. Viewer interface
+- The menu is built from zarrscape.json:
+  - layers grouped by kind;
+  - a date picker for `key@date` groups;
+  - the ground choice;
+  - per-layer recipe text ("bilinear from 30 m, mean pyramid").
+- Legends: colour ramps per kind (continuous, diverging centred on 0, cyclic phase, greys, greens), and a class
+  legend with names for categorical layers.
+- One map or two linked maps (one camera; left | right in landscape, top / bottom in portrait), each with its own
+  legend and info box (bottom-right).
+- Resolution: auto, or forced (WP7) per the menu; the info box shows "colour X m · terrain Y m · auto|forced".
+- Exaggeration slider; the default comes from the relief (flat sites get more).
+- Full-screen button; portrait / landscape layouts; touch-sized buttons.
+- **Done when** a headless check (`tests/viewer/check_interface.js`) on the synthetic store covers:
+  - every layer and date draws;
+  - the categorical legend shows 5 classes;
+  - the split view is linked (dragging one side turns the shared camera);
+  - forced resolution changes the drawn cell size;
+  - the slider changes the heights;
+  - portrait and landscape layouts;
+  - no console errors.
+
+### WP9. Banner rebuilt with the package
+- `examples/banner_from_agu.py` (not part of the package; it reads Anant's local data, read-only) rebuilds the AGU
+  Banner store with zarrscape. Sources:
+  - the base: the prototype's 3 m elevation;
+  - LiDAR 2021 at 3 m;
+  - the 30 m maps in `<research repo>/data/agu_poster/agu_page/*.npz`. They sit on the prototype's 30 m grid: its
+    `transform_3m` with a 30 m cell, 551 x 505; see `<research repo>/ml/AGU/build_agu_page_store.py`;
+  - the radar layers.
+- Written to a temp folder, not the repo.
+- **Done when:**
+  - per-layer statistics match the AGU store's within int16 precision;
+  - the viewer check passes on it;
+  - PROGRESS.md reports the build time and size.
+
+### WP10. publish.py + offline copy + cli.py
+- `zs.publish(store, out_dir, *, offline="auto")`: copies the viewer and the store (or links it with
+  `store_url=`) into a folder any static host serves.
+- `offline="auto"`: the whole store is saved when under 1 GB, else only the tiles already viewed. It uses a service
+  worker with the build number in every address (the 2026-12-06 AGU bug); range requests are answered from saved
+  shard files.
+- `cli.py`: `zarrscape view <store>`, `zarrscape publish <store> <out>`, `zarrscape demo` (builds the synthetic store
+  in a temp folder and opens it), `zarrscape describe <store>`, `zarrscape validate <store>`.
+- **Done when:**
+  - a published folder served by `python -m http.server` works in the headless check, including after the server
+    stops (offline);
+  - an update test like `<research repo>/ml/AGU/check_agu_page_update.js` passes (old offline copy, new store, one
+    reload);
+  - every CLI command has a test.
+
+### WP11. Docs + CI
+- `README.md`: what it is, install, the 6-line example from PLAN.md section 1, `zarrscape demo`, a screenshot
+  placeholder (Anant adds the image), links.
+- `docs/format.md`: the store format, A3 plus everything needed to read a store without zarrscape.
+- `CHANGELOG.md`.
+- `.github/workflows/ci.yml`: pytest + ruff on Windows, Linux and macOS, Python 3.12 and 3.13, plus building the
+  wheel. The file is written but not pushed.
+- **Done when:** the README example runs as a test (doctest or a script test); the format doc is complete enough
+  that a test reads a tile using only its instructions (reuse the WP3 test).
+
+### WP12. Packaging + release preparation
+- `python -m build` → wheel + sdist. Install the wheel into a **fresh** temp venv (Python 3.12). Then:
+  - `zarrscape demo --no-open` builds and validates;
+  - `zarrscape validate` passes;
+  - the installed package contains the viewer files.
+- Write `RELEASING.md`: the exact steps for TestPyPI and then PyPI (trusted publishing from GitHub Actions or an
+  API token), the GitHub repo creation, and the version bump.
+- **Do not** upload, push or create repos: add a QUESTIONS.md entry asking Anant for the OK and the account details.
+- **Done when:** the fresh-venv test passes and RELEASING.md is written.

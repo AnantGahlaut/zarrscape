@@ -268,17 +268,17 @@ tests, the clean-venv install check, the format document.
 
 ---
 
-## 6. How we work (Anant, 2026-12-13: mixed)
+## 6. How we work (Anant, 2026-12-13: agents build, Anant checks in)
 
-1. **Core (grid.py, store.py, view.py, `__init__`):** Anant writes the files, class definitions, method
-   signatures and rough docstrings. Claude fills in the bodies and tests under them, keeping Anant's docstring
-   marked `ORIGINAL (Anant):` until he has checked the method. No changes to his signatures without asking.
-2. **Everything else:** Claude drafts code, docstrings and tests from this plan, one module at a time; Anant reviews
-   the diff and changes anything before the next module.
-3. Anant's code style throughout: one step per line, descriptive names, named keyword arguments, plain loops,
-   short `#` comments.
-4. Each session ends with a local commit, with no Claude attribution in commit messages. Pushing, making the GitHub
-   repo public and uploading to (Test)PyPI happen only with Anant's OK each time.
+Anant is busy with finals, so **agents build zarrscape from this plan, and Anant checks in at the milestones**.
+This replaces the mixed way of working agreed earlier the same day.
+- `CLAUDE.md`: the rules every agent follows (environment, what needs Anant's OK, code style, tests, reporting).
+- `TASKS.md`: the fixed interfaces (Grid, Store, zarrscape.json, kinds) and 12 work packages, each with "done when"
+  tests and milestones M1–M5.
+- `PROGRESS.md`: what each agent built and tested, plus "Try it" commands. **This is where Anant checks in.**
+- `QUESTIONS.md`: decisions and OKs only Anant can give. Agents keep working on other things meanwhile.
+- Pushing, creating or publicising repos, and (Test)PyPI uploads happen only with Anant's OK. Commits are local and
+  carry no AI attribution.
 
 ---
 
