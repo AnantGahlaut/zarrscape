@@ -4,7 +4,8 @@
 model output) on 3D terrain in a window, streaming only the tiles the camera needs. The same store and viewer work
 on a laptop and on any static web host (GitHub Pages, S3, the lab's server), with no server code.
 
-**Deadline:** v0 on PyPI by **Wed 31 Dec 2026**. v1 in Jan–Feb 2027.
+**Deadline:** v0.1 on PyPI around **Sat 3 Jan 2027** (moved from Dec 31 for Zarr v3, Anant 2026-12-13); 0.2 around
+Jan 14; v1 in Feb 2027.
 
 **Starting point:** the AGU 2026 demo (`<research repo>/results/snow_depth_agu2026_site`, live at
 anantgahlaut.github.io/snow-depth-agu2026). Its viewer already does tiled streaming, split view, auto/fixed resolution,
@@ -15,8 +16,8 @@ Banner Summit store becomes the first real example and the regression test.
 **What changed since draft 3 (2026-10-21):**
 - Split into **v0** (ship by Dec 31) and **v1** (later). Everything not needed for "pip install, build a store,
   view it, publish it" moves to v1.
-- **Format:** v0 uses the demo format (Zarr v2-style files, our own writer, NumPy only); Zarr v3 moves to v1
-  (Anant, 2026-12-13; replaces D1/D2 for v0).
+- **Format:** Zarr v3 with sharding from the start, written by zarr-python (Anant, 2026-12-13). This is his October
+  D1/D2 again, chosen after the no-maximum-size decision made one file per tile the weak point.
 - **Way of working:** mixed (Anant, 2026-12-13; section 6).
 - Name stays **zarrscape** (Anant, 2026-12-13). The AGU demo page title ("zarrscrape demo") gets updated to match.
 
@@ -141,9 +142,7 @@ What makes that work (all in v0):
    out the cost ("needs 39,000 tiles = 5 GB; showing the nearest 512, the rest coarser"), warns, and lets the user
    raise the limit if the computer can take it.
 
-Known limit, fixed in v1: in the v0 format each tile is one file. A 1 m, 1,000 km store is ~15 million files, which
-disks and S3 handle badly. Zarr v3 sharding (many tiles per file) in v1 makes terabyte stores practical; v0 is
-comfortable up to roughly hundreds of GB.
+Files stay manageable because tiles are sharded (section 3). A 1 m, 1,000 km store is ~4,000 files, not ~15 million.
 
 
 **v0 contains:**
@@ -157,17 +156,17 @@ comfortable up to roughly hundreds of GB.
 | size | no maximum (section 1e): per-tile detail, tile cache, precision, block-wise resumable builder, forced resolution with cost warnings |
 | format | the demo format, written down in `docs/format.md` (section 3) |
 | viewer | a new tile engine (section 1e) with the AGU viewer's interface: menu built from the store's layers (grouped by kind, with a date picker), one map or two linked maps, auto / forced resolution, terrain at the colours' resolution, exaggeration slider, legend, fps + resolution box, touch + mouse, full-screen button |
-| `view()` | local server (byte ranges, quiet) + app window / tab; in local Jupyter, an iframe (`zs.view(store, inline=True)`) |
-| `publish()` | static folder: viewer + store; offline copy (service worker, versioned) of the whole store when small (default under 1 GB), otherwise of the tiles already viewed |
+| `view()` | local server (HTTP range requests, quiet) + app window / tab; in local Jupyter, an iframe (`zs.view(store, inline=True)`) |
+| `publish()` | static folder: viewer + store; offline copy (service worker, versioned) of the whole store when small (default under 1 GB: whole shard files, ranges answered from the saved copy), otherwise of the tiles already viewed |
 | CLI | `view`, `publish`, `demo` |
 | example | `zarrscape.examples.synthetic()`: a 4 km synthetic site (terrain, snow, a "model", its error), used by `demo`, the README and the tests |
 | tests | pytest (grid, kinds, pyramid, store round trip, validate, server) + a headless-Chrome viewer check on the synthetic store |
 | docs | README (install, the example above, one screenshot, format summary), `docs/format.md`, CHANGELOG |
 | release | GitHub repo + PyPI 0.1.0 (each step only with Anant's OK) |
 
-**Coming in 0.2 (~Jan 10):** RGB imagery (3-band images drawn as the image), the time-series player (date slider + play).
+**Coming in 0.2 (~Jan 14):** RGB imagery (3-band images drawn as the image), the time-series player (date slider + play).
 
-**Not in v0 (moved to v1):** Zarr v3 (+ sharding for terabyte stores), xarray cubes / Zarr groups as inputs (NetCDF and HDF5 rasters already work
+**Not in v0 (moved to v1):** xarray cubes / Zarr groups as inputs (NetCDF and HDF5 rasters already work
 through GDAL), terrain download (3DEP / Copernicus), value readout, compare / swipe, 2D mode, markers (e.g. SNOTEL pins), anywidget for Colab /
 VS Code, the MkDocs site, the SnowEx atlas HDF5 reader, the in-situ points tool. The **exaggeration slider moves into
 v0**: flat places (fields, coasts) need more of it than mountains, and the default comes from the relief.
@@ -193,22 +192,27 @@ example works on Anant's Banner Summit GeoTIFFs.
 
 ---
 
-## 3. The store format (v0, written down in `docs/format.md`)
+## 3. The store format (Zarr v3 + sharding, written down in `docs/format.md`)
 
-The format the AGU demo uses, cleaned up and versioned (`"zarrscape_format": "0.1"`).
-- A store is a folder. Each layer is a group; each level of its pyramid is a Zarr v2 array (`.zarray`, `.zattrs`):
-  level 0 = finest, then 2 x 2 coarser (power-of-two multiples of the base grid). Layers may also give their own list
-  of cell sizes (as the demo's 3 / 6 / 15 / 30 / 60 / 99 m LiDAR).
-- Values are int16 in 256 x 256 zlib chunks, named `row.col`: value = stored x scale + offset; -32768 = no data;
-  -32767 is reserved for the viewer. Empty chunks are not written.
-- The root `.zattrs` holds the format version, CRS, base grid, ground layer, build number, the layer list and each
-  layer's recipe. Chunks are **not** listed (a big store has millions): a missing chunk means no data. The viewer
-  only asks for a tile whose parent tile has data, and treats a 404 as empty. (The AGU demo listed every chunk; that
-  only works for small stores.)
-- Consolidated metadata: `.zmetadata`, plus `zmetadata.json` for web hosts that hide dot-files.
-- Every request from the viewer carries the build number (`?v=`), so a saved offline copy can never mix with a newer
+Versioned as `"zarrscape_format": "0.1"`; written through zarr-python (>= 3.4).
+- **A store is a folder (a Zarr v3 group).** Each layer is a group; each level of its pyramid is an array (`0` =
+  finest, then coarser). Every level is a power-of-two multiple of the base cell, or a list of cell sizes the user
+  gave (as the AGU demo's 3 / 6 / 15 / 30 / 60 / 99 m LiDAR).
+- **Arrays:** int16, value = stored x `scale_factor` + `add_offset` (layer attributes); fill value -32768 = no
+  data (-32767 reserved for the viewer); `dimension_names` `["y", "x"]`.
+- **Sharding:** the viewer's tile = a 256 x 256 inner chunk. Shards hold up to 64 x 64 tiles (16,384 x 16,384 cells),
+  inner codecs `bytes` (little endian) + `gzip` (browsers decode it natively), index at the end of each shard with
+  `crc32c`. A shard with no data is not written; an empty tile inside a shard has the empty index entry.
+  Banner ≈ 100 files; a 2 TB store ≈ 4,000.
+- **Description:** zarr-python's consolidated metadata in the root `zarr.json`, plus `zarrscape.json`: one small file
+  with everything the viewer needs (format version, CRS, base grid, ground, build number, layers, kinds, recipes,
+  level shapes). The viewer reads only that file, then tiles.
+- **Reading a tile (viewer):** fetch the shard's index once with an HTTP range request (the last 64 KB), cache it,
+  then fetch the tile's bytes with a range request. Works on S3, GitHub Pages, any static host and the local server
+  (which supports ranges).
+- **Updates:** every request carries the build number (`?v=`), so a saved offline copy never mixes with a newer
   store (the 2026-12-06 AGU bug).
-- Readable by zarr-python and xarray as Zarr v2 arrays.
+- Any zarr-python / xarray user opens the store directly; the tests prove it.
 
 ---
 
@@ -237,29 +241,29 @@ zarrscape/
   .github/workflows/ci.yml  tests + ruff + build on Windows, Linux, macOS (Python 3.10 and 3.12)
 ```
 
-Dependencies (required, Anant 2026-12-13): **numpy, rasterio (GDAL), pyproj**. rasterio's wheels include GDAL for
-Windows, macOS and Linux, so `pip install zarrscape` works without system packages. zarr-python comes in v1.
+Dependencies (required, Anant 2026-12-13): **numpy >= 2, zarr >= 3.4, rasterio (GDAL), pyproj**. **Python >= 3.12**
+(zarr-python 3.4 needs it). rasterio's wheels include GDAL for Windows, macOS and Linux, so `pip install zarrscape`
+works without system packages.
 
 ---
 
-## 5. Schedule (Dec 14–31)
+## 5. Schedule (Dec 14 – Jan 3)
 
 | Dates | Anant | Claude | Milestone |
 | --- | --- | --- | --- |
-| Sun 14 – Mon 15 | signatures + docstrings: grid.py, store.py (the base, recipes, rebuild), view.py, `__init__` | pyramid.py (all coarsen methods, block-wise), kinds.py, examples.py (synthetic site) + tests; `docs/format.md` | |
-| Tue 16 – Wed 17 | review | Grid + Store bodies under Anant's docstrings; readers.py: any GDAL file onto the base (auto UTM, resolution, resampling, units, bands), block-wise, parallel, resumable + tests | **M1: a DEM in degrees + a 30 m layer become a valid store; a 20 GB synthetic store builds with small memory** |
-| Thu 18 – Sat 20 | review | the tile engine (per-tile detail, tile cache, precision), server.py, view.py (app window); a test server that makes tiles on the fly for a 1,000 km x 1,000 km, 1 cm "store" with nothing on disk | **M2: `zs.view()` opens a window; the 1,000 km / 1 cm test scene zooms smoothly** |
-| Sun 21 – Mon 22 | test files of other kinds (land cover, several dates) | interface from kinds (menu, legend, date picker), categorical, split view, auto / forced resolution with cost warnings, exaggeration slider; Banner rebuilt with the package | **M3: Banner looks like the AGU demo; land cover works** |
-| Mon 22 | **checkpoint: on track?** | | |
-| Tue 23 | review | publish.py (offline copy), cli.py, headless viewer checks, README, CI | **M4: `zarrscape demo` + `publish` work** |
+| Sun 14 – Mon 15 | signatures + docstrings: grid.py, store.py (the base, recipes, rebuild), view.py, `__init__` | pyramid.py (all coarsen methods, block-wise), kinds.py, examples.py (synthetic site) + tests; `docs/format.md` (section 3) | |
+| Tue 16 – Thu 18 | review | Grid + Store bodies under Anant's docstrings: zarr-python sharded writes, block-wise, parallel, resumable; readers.py: any GDAL file onto the base (auto UTM, resolution, resampling, units, bands) + tests (zarr / xarray open the result) | **M1: a DEM in degrees + a 30 m layer become a valid Zarr v3 store; a 20 GB synthetic store builds with small memory** |
+| Fri 19 – Sun 21 | review | the tile engine (per-tile detail, tile cache, precision) + the sharded reader (range requests, cached shard indexes), server.py (ranges), view.py (app window); the on-the-fly 1,000 km x 1,000 km, 1 cm test scene | **M2: `zs.view()` opens a window; the 1,000 km / 1 cm test scene zooms smoothly** |
+| Mon 22 – Tue 23 | test files of other kinds (land cover, several dates) | interface from kinds (menu, legend, date picker), categorical, split view, auto / forced resolution with cost warnings, exaggeration slider; Banner rebuilt with the package | **M3: Banner looks like the AGU demo; land cover works** |
+| Tue 23 | **checkpoint: on track?** | | |
 | Wed 24 – Fri 26 | holidays | light: fixes from review | |
-| Sat 27 – Sun 28 | OK each outward step | build the wheel, install into a clean venv (Windows, Linux, macOS via CI), TestPyPI upload | **M5: `pip install` from TestPyPI works in a fresh venv** |
-| Mon 29 – Tue 30 | final review; GitHub + PyPI accounts | fixes; GitHub public; PyPI 0.1.0 | **v0.1.0 released** |
-| Wed 31 | | buffer | |
-| ~Sat 10 Jan | | RGB imagery, time-series player | **0.2** |
+| Sat 27 – Mon 29 | review | publish.py (offline copy with shards), cli.py, headless viewer checks, README, CI | **M4: `zarrscape demo` + `publish` work** |
+| Tue 30 – Thu 1 | OK each outward step | build the wheel, install into a clean venv (Windows, Linux, macOS via CI), TestPyPI upload | **M5: `pip install` from TestPyPI works in a fresh venv** |
+| Fri 2 – Sat 3 | final review; GitHub + PyPI accounts | fixes; GitHub public; PyPI 0.1.0 | **v0.1.0 released** |
+| ~Wed 14 Jan | | RGB imagery, time-series player | **0.2** |
 
-The unlimited-size engine (section 1e) took the time RGB imagery and the time-series player needed, so those two
-move to 0.2 (Anant, 2026-12-13). **Dec 22 checkpoint:** if behind, Anant chooses what else moves to 0.2. Never cut:
+Zarr v3 + sharding adds ~2.5 days, so the release moves to about Jan 3 with nothing cut (Anant, 2026-12-13).
+**Dec 23 checkpoint:** if behind, Anant chooses what moves to 0.2. Never cut:
 tests, the clean-venv install check, the format document.
 
 ---
@@ -282,18 +286,19 @@ tests, the clean-venv install check, the format document.
 
 | # | Question | Decision |
 | --- | --- | --- |
-| D1 | Format | v0: demo format (Zarr v2-style); v1: Zarr v3 + GeoZarr, still reading v0 (Anant, 2026-12-13) |
-| D2 | Writer | v0: our own (NumPy + zlib); v1: zarr-python 3 (Anant, 2026-12-13) |
+| D1 | Format | Zarr v3 + sharding from v0 (Anant, 2026-12-13; section 3); GeoZarr conventions where they fit; a single-file zip export for small stores in v1 |
+| D2 | Writer | zarr-python >= 3.4, so Python >= 3.12 and NumPy >= 2 for users (Anant, 2026-12-13) |
 | D3 | Stored values | int16 + scale for every level (Anant, 2026-10-21); the optional float copy of level 0 moves to v1 |
 | D4 | Viewer code | plain JavaScript modules, no build step (recommended in draft 3, unchanged) |
 | D5 | Jupyter | v0: iframe in local Jupyter; v1: anywidget |
-| D6 | Big layers | no maximum size: per-tile detail + tile cache + precision + terabyte builder in v0; sharding in v1 (Anant, 2026-12-13) |
+| D6 | Big layers | no maximum size: per-tile detail + tile cache + precision + terabyte builder + sharding, all in v0 (Anant, 2026-12-13) |
 | D7 | Docs | v0: README + format.md; v1: MkDocs on GitHub Pages |
 | D8 | Name | zarrscape (Anant, 2026-12-13) |
 | D9 | How it shows | app window (Chrome / Edge app mode), browser-tab fallback (Anant, 2026-12-13) |
 | D10 | rasterio + pyproj | required, with lots of user choice (Anant, 2026-12-13) |
 | D11 | The base | the main map is called "base"; everything lives on its grid at its resolution by default; the user chooses the base, its resolution, the mapping math and the pyramid math (sections 1b–1c) (Anant, 2026-12-13) |
-| D12 | Map types | v0: continuous, terrain, differences + radar, categorical, several dates per layer; 0.2 (~Jan 10): RGB imagery, time-series player (Anant, 2026-12-13) |
+| D12 | Map types | v0: continuous, terrain, differences + radar, categorical, several dates per layer; 0.2 (~Jan 14): RGB imagery, time-series player (Anant, 2026-12-13) |
+| D13 | Release date | v0.1 around Jan 3, keeping everything in its scope (Anant, 2026-12-13) |
 
 **Still to decide (before Dec 27):**
 

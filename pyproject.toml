@@ -8,12 +8,11 @@ version = "0.0.1"
 description = "Stream gridded data onto 3D terrain from a tiled Zarr store, in a window, a notebook or on the web."
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 authors = [{ name = "Anant Gahlaut" }]
-dependencies = ["numpy>=1.23", "pyproj>=3.4", "zarr>=3.0"]
+dependencies = ["numpy>=2", "zarr>=3.4", "rasterio>=1.4", "pyproj>=3.6"]
 
 [project.optional-dependencies]
-geotiff = ["rasterio>=1.3"]
 xarray = ["xarray>=2023.1"]
 docs = ["mkdocs-material", "mkdocstrings[python]"]
 test = ["pytest>=7"]
@@ -30,4 +29,4 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py312"
