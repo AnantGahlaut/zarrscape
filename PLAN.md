@@ -46,13 +46,91 @@ zarrscape publish site.zarr out/    # same as zs.publish
 zarrscape demo                      # builds and opens the synthetic example (nothing to download)
 ```
 
+### 1b. The base, and lots of choice (Anant, 2026-12-13)
+
+**The base is the main map.** Everything lives on top of it, at its grid (CRS, origin, extent) and, by default, at
+its resolution. The user picks which file is the base and can change its resolution. zarrscape takes almost any
+raster file and makes it usable, and the user decides how. Every choice has a sensible default, so the short example
+above still works.
+
+```python
+store = zs.Store.create(
+    "site.zarr",
+    base="dem.tif",            # any file GDAL reads (GeoTIFF, COG, NetCDF, .img, .asc, JPEG2000, VRT, ...), a URL,
+                               # or (array, grid)
+    base_kind="terrain",       # terrain = the 3D ground; any other kind = a flat map (add a ground later if wanted)
+    crs="auto",                # "auto" (local UTM if the file is in degrees, else the file's own), "native", or any EPSG / WKT
+    resolution="native",       # "native", metres (e.g. 10), or relative to native ("2x" coarser, "1/2" finer)
+    bounds=None,               # crop, in the store CRS or as lon / lat
+    resampling="auto",         # how the base goes onto its new grid when crs / resolution change (section 1c)
+    band=1, nodata="file", units="file", vertical_units="file",   # or "m" / "ft"; feet become metres for the 3D shape
+    scale=1.0, offset=0.0,     # value = file value x scale + offset
+)
+
+store.add_layer(
+    "landcover", "nlcd.tif",
+    kind="categorical",        # continuous (default) / terrain / difference / coherence / phase / fraction /
+                               # categorical / rgb
+    resolution="base",         # "base" (default), "native" (the base multiple closest to the file's own), metres,
+                               # or "2x" / "1/4" of the base
+    resampling="mode",         # how the file is mapped onto the base grid (section 1c); default from the kind
+    coarsen="mode",            # how the coarser pyramid levels are made: mean / median / min / max / mode / nearest /
+                               # phase-mean
+    levels="auto",             # or an explicit list of cell sizes, e.g. [3, 6, 15, 30, 60, 99] (as the AGU LiDAR)
+    classes=None,              # categorical: {value: (name, colour)}; default from the file's colour table
+    colormap=None, range=None, # continuous: colours and colour range; default from the kind and the 2-98 % values
+    date=None,                 # time series: the same name with different dates = one layer with a date slider
+    band=1, nodata="file", units="file", scale=1.0, offset=0.0,
+    transform=None,            # any Python function applied to the values first, e.g. lambda a: a * 0.3048
+)
+
+store.set_ground("dem")                    # which terrain layer is the 3D ground (default: the base, if terrain)
+store.rebuild(resolution=10)               # every layer remembers its recipe (source + choices): rebuild them all
+store.rebuild_layer("landcover", resampling="nearest")    # or one, with a different choice
+store.describe()                           # table: layers, kinds, recipes, resolutions, sizes
+```
+
+**Rules that keep it simple underneath:**
+- Every layer is on the base grid: same CRS and origin. A layer's cell size is the base cell x an integer
+  (coarser) or ÷ an integer (finer), so tiles always line up.
+- Default resolution of everything = the base's. Changing the base resolution (`rebuild`) moves every layer with it,
+  unless a layer chose its own.
+- The 3D ground is the base when it is terrain, otherwise any terrain layer (`set_ground`), or none (a flat 2D map).
+- The store records each layer's recipe, so the viewer can show it ("bilinear from 30 m, mean pyramid") and the
+  user can rebuild with other choices to experiment.
+
+### 1c. Mapping a file onto the base: the math (the user's choice)
+
+| `resampling=` | What it does | Default for |
+| --- | --- | --- |
+| `nearest` | the value of the nearest source cell | categorical |
+| `bilinear` | distance-weighted mean of the 4 nearest | continuous / terrain, when the base is finer than the file |
+| `cubic`, `cubic_spline`, `lanczos` | smooth higher-order fits | (choice) |
+| `average` | mean of every source cell inside the base cell | continuous / terrain, when the base is coarser than the file |
+| `mode` | most common value inside the base cell | categorical, when coarser |
+| `min`, `max`, `med`, `q1`, `q3`, `sum`, `rms` | other summaries of the cells inside | (choice) |
+| `"auto"` | bilinear when going finer, average when going coarser, nearest / mode for categories | everything |
+
+These are GDAL's methods (through rasterio), so every file type gets the same choices. `coarsen=` uses the same
+idea for the pyramid levels, plus `phase-mean` (the angle of the mean of e^(i·phase)) for wrapped radar phase.
+
+### 1d. How it shows: an app window (Anant, 2026-12-13)
+
+`zs.view()` starts a small local server and opens **Chrome or Edge in app mode**: its own window, no tabs, no
+address bar. Edge is always present on Windows. If neither browser exists, it opens a normal browser tab;
+`zs.view(store, window="tab")` forces one. Nothing extra to install. In a script or the command line it runs until
+Ctrl+C; in Jupyter or an interactive session it runs in the background and returns at once.
+
+**Still to discuss:** the maximum size (section 7, N5).
+
 **v0 contains:**
 
 | Piece | What it does in v0 |
 | --- | --- |
-| `Grid` | CRS (EPSG / WKT), affine transform, shape; from a GeoTIFF or by hand; pyramid level grids; alignment check |
-| `Store` | create, open, add_layer (NumPy array or GeoTIFF on the grid or an exact power-of-two multiple), set_ground, remove_layer, describe, read, validate |
-| kinds | terrain, snow_depth, difference, coherence, fraction, phase (unwrapped, plain mean), generic: colours, units, coarsening |
+| `Grid` | CRS (EPSG / WKT), affine transform, shape; from any raster, from bounds, or by hand; auto UTM; level grids; alignment check |
+| the base | sections 1b–1c: any GDAL file (or array) as the base; crs / resolution / bounds / resampling / units choices |
+| `Store` | create (with a base), open, add_layer (any GDAL file or array, mapped onto the base with the chosen math), set_ground, rebuild, rebuild_layer, remove_layer, describe, read, validate |
+| kinds | terrain, continuous, difference, coherence, fraction, phase, **categorical** (classes, names, colours, mode coarsening), **rgb** (3-band imagery drawn as the image), with **time series** (date slider + play) for any of them |
 | format | the demo format, written down in `docs/format.md` (section 3) |
 | viewer | the AGU viewer made general: menu built from the store's layers (grouped by kind, with a date picker), one map or two linked maps, auto / fixed resolution, terrain at the colours' resolution, legend, fps + resolution box, touch + mouse, full-screen button |
 | `view()` | local server (byte ranges, quiet) + app window / tab; in local Jupyter, an iframe (`zs.view(store, inline=True)`) |
@@ -63,10 +141,11 @@ zarrscape demo                      # builds and opens the synthetic example (no
 | docs | README (install, the example above, one screenshot, format summary), `docs/format.md`, CHANGELOG |
 | release | GitHub repo + PyPI 0.1.0 (each step only with Anant's OK) |
 
-**Not in v0 (moved to v1):** Zarr v3, xarray / Zarr inputs, reprojection, terrain download (3DEP / Copernicus),
-paged textures for layers above ~16,000 cells a side, value readout, compare / swipe, 2D mode and exaggeration slider,
-markers (e.g. SNOTEL pins), anywidget for Colab / VS Code, the MkDocs site, the SnowEx atlas HDF5 reader, the
-in-situ points tool.
+**Not in v0 (moved to v1):** Zarr v3, xarray cubes / Zarr groups as inputs (NetCDF and HDF5 rasters already work
+through GDAL), terrain download (3DEP / Copernicus), paged textures for layers above ~16,000 cells a side (unless
+N5 decides otherwise), value readout, compare / swipe, 2D mode, markers (e.g. SNOTEL pins), anywidget for Colab /
+VS Code, the MkDocs site, the SnowEx atlas HDF5 reader, the in-situ points tool. The **exaggeration slider moves into
+v0**: flat places (fields, coasts) need more of it than mountains, and the default comes from the relief.
 
 **Done means:** in a fresh virtual environment on Windows (and on Linux / macOS through CI),
 `pip install zarrscape` then `zarrscape demo` opens a window showing the synthetic site in 3D, and the README
@@ -131,8 +210,8 @@ zarrscape/
   .github/workflows/ci.yml  tests + ruff + build on Windows, Linux, macOS (Python 3.10 and 3.12)
 ```
 
-Dependencies: **numpy** only (required). Optional extra `zarrscape[geotiff]` = rasterio. pyproj moves to v1 (only
-needed for reprojection and latitude / longitude readout). zarr-python moves to v1.
+Dependencies (required, Anant 2026-12-13): **numpy, rasterio (GDAL), pyproj**. rasterio's wheels include GDAL for
+Windows, macOS and Linux, so `pip install zarrscape` works without system packages. zarr-python comes in v1.
 
 ---
 
@@ -140,18 +219,20 @@ needed for reprojection and latitude / longitude readout). zarr-python moves to 
 
 | Dates | Anant | Claude | Milestone |
 | --- | --- | --- | --- |
-| Sun 14 – Mon 15 | signatures + docstrings: grid.py, store.py, view.py, `__init__` | pyramid.py, kinds.py, examples.py (synthetic site) + tests; `docs/format.md` | |
-| Tue 16 – Wed 17 | review | Grid + Store bodies under Anant's docstrings + tests (write, read back, validate) | **M1: the synthetic store is written and passes validate()** |
-| Thu 18 – Fri 19 | review | server.py, view.py, viewer port reading any store | **M2: `zs.view(synthetic)` opens a window** |
-| Sat 20 – Sun 21 | Banner GeoTIFFs for the example | GeoTIFF reader; Banner store rebuilt with the package; viewer menu from kinds + dates | **M3: Banner through the package looks like the AGU demo** |
-| Mon 22 – Tue 23 | review | publish.py (offline copy), cli.py, headless viewer check, README, CI | **M4: `zarrscape demo` + `publish` work** |
+| Sun 14 – Mon 15 | signatures + docstrings: grid.py, store.py (incl. the base, recipes, rebuild), view.py, `__init__`; decide N5 (max size) | pyramid.py (all coarsen methods), kinds.py, examples.py (synthetic site) + tests; `docs/format.md` | |
+| Tue 16 – Wed 17 | review | Grid + Store bodies under Anant's docstrings; readers.py: any GDAL file onto the base (auto UTM, resolution, resampling, units, bands) + tests | **M1: a DEM in degrees + a 30 m layer become a valid store** |
+| Thu 18 – Fri 19 | review | server.py, view.py (app window), viewer port reading any store; exaggeration slider | **M2: `zs.view()` opens it in an app window** |
+| Sat 20 – Sun 21 | test files of other kinds (land cover, imagery, a time series) | categorical (classes, legend, mode) + time series (date slider, play); Banner rebuilt with the package | **M3: Banner looks like the AGU demo; land cover and a time series work** |
+| Mon 22 – Tue 23 | **checkpoint: on track?** | RGB imagery; publish.py (offline copy), cli.py, headless viewer check, README, CI | **M4: every map type, `demo` and `publish` work** |
 | Wed 24 – Fri 26 | holidays | light: fixes from review | |
-| Sat 27 – Sun 28 | OK each outward step | build the wheel, install into a clean venv, TestPyPI upload | **M5: `pip install` from TestPyPI works in a fresh venv** |
+| Sat 27 – Sun 28 | OK each outward step | build the wheel, install into a clean venv (Windows, Linux, macOS via CI), TestPyPI upload | **M5: `pip install` from TestPyPI works in a fresh venv** |
 | Mon 29 – Tue 30 | final review; GitHub + PyPI accounts | fixes; GitHub public; PyPI 0.1.0 | **v0.1.0 released** |
 | Wed 31 | | buffer | |
 
-If something slips, cut in this order: Jupyter inline, the full-screen button, CI on macOS. Never cut: tests, the
-clean-venv install check, the format document.
+All six map types and the choices in 1b–1c add about 4 days to draft 4's first schedule, which uses up most of the
+buffer. **Dec 22 checkpoint:** if behind, Anant chooses what moves to 0.2 (in early January). The likely candidates
+are the play button, Jupyter inline and RGB pyramids above 4 levels. Never cut: tests, the clean-venv install check,
+the format document.
 
 ---
 
@@ -181,6 +262,10 @@ clean-venv install check, the format document.
 | D6 | Big layers | one texture per level in v0 (fine up to ~16k cells a side; Banner at 3 m is 5,515); paged textures in v1 |
 | D7 | Docs | v0: README + format.md; v1: MkDocs on GitHub Pages |
 | D8 | Name | zarrscape (Anant, 2026-12-13) |
+| D9 | How it shows | app window (Chrome / Edge app mode), browser-tab fallback (Anant, 2026-12-13) |
+| D10 | rasterio + pyproj | required, with lots of user choice (Anant, 2026-12-13) |
+| D11 | The base | the main map is called "base"; everything lives on its grid at its resolution by default; the user chooses the base, its resolution, the mapping math and the pyramid math (sections 1b–1c) (Anant, 2026-12-13) |
+| D12 | Map types in v0 | all: continuous, terrain, differences + radar, categorical, RGB imagery, time series (Anant, 2026-12-13) |
 
 **Still to decide (before Dec 27):**
 
@@ -190,3 +275,4 @@ clean-venv install check, the format document.
 | N2 | First version number | 0.1.0 / 0.0.1 | 0.1.0 (first usable release) |
 | N3 | PyPI publishing | trusted publishing from GitHub Actions / an API token | trusted publishing (no token on the laptop); needs a PyPI account with 2FA, which Anant makes |
 | N4 | The AGU demo page | leave it / rebuild it with zarrscape 0.1 | rebuild in January, as the v1 showcase |
+| N5 | Maximum size | to discuss with Anant: biggest base / layer v0 accepts, what happens above it (coarser level 0 with a warning / paged textures / refuse), memory while building | after the base design is agreed |
