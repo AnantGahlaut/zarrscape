@@ -59,3 +59,18 @@ Options: A: cells only (shapes may differ) · B: cells and shape.
 Recommendation: A. A1's comment now says so.
 Blocking: nothing (WP3 builds on A; easy to tighten if Anant prefers B).
 **Answer:**
+
+## Q6 (2026-12-13, WP3): four small corrections to the WP3 spec, found by the review
+Context: the WP3 review found these places where the code and TASKS.md differ. The code's choice is applied and
+TASKS.md / PLAN.md now say so; each is easy to change back.
+1. `dimension_names` are `["y<n>", "x<n>"]` for level n, not `["y", "x"]`: xarray opens a layer's group as one
+   dataset, and levels of different sizes can't share a dimension name.
+2. The build number is `YYYYMMDD-HHMMSS.ffffff` (to the microsecond), so two changes in the same second still get
+   different numbers and the viewer never shows a stale copy.
+3. `xarray.open_zarr(path, group="base/0")` can't work (base/0 is an array, not a group); the test opens
+   `group="base"`, which gives every level of the base as a variable.
+4. The explicit `levels` list (e.g. [3, 6, 15, 30, 60, 99]) needs coarsening by factors other than 2, so it moves to
+   WP4 with the readers.
+Recommendation: keep all four.
+Blocking: nothing.
+**Answer:**

@@ -2,6 +2,11 @@ import gzip
 import json
 import shutil
 import struct
+import subprocess
+import sys
+import threading
+import time
+import tracemalloc
 from fractions import Fraction
 
 import numpy as np
@@ -10,8 +15,9 @@ import xarray
 import zarr
 
 import zarrscape
+from zarrscape import store as store_module
 from zarrscape.grid import Grid
-from zarrscape.store import Store, _get_array, _LayerBuilder, _remove_if_empty
+from zarrscape.store import Store, _default_workers, _get_array, _LayerBuilder, _remove_if_empty, _total_memory
 
 
 def make_grid(rows=600, cols=520, cell=10.0, crs=32611):
@@ -21,6 +27,79 @@ def make_grid(rows=600, cols=520, cell=10.0, crs=32611):
 def terrain(rows=600, cols=520):
     y, x = np.mgrid[0:rows, 0:cols]
     return 2000.0 + 300.0 * np.sin(x / 90.0) * np.cos(y / 70.0)
+
+
+class FailingValues:
+    """Values that raise an error on a given read, like a disk that goes away part-way through a build."""
+
+    def __init__(self, values, reads_before_failing):
+        self.values = values
+        self.shape = values.shape
+        self.dtype = values.dtype
+        self.reads_left = reads_before_failing
+
+    def __getitem__(self, key):
+        self.reads_left -= 1
+        if self.reads_left < 0:
+            raise RuntimeError("disk unplugged")
+        return self.values[key]
+
+
+class GeneratedValues:
+    """Terrain made on the fly for each block read, so a large layer needs no array in memory."""
+
+    def __init__(self, size):
+        self.shape = (size, size)
+        self.dtype = np.dtype("float64")
+
+    def __getitem__(self, key):
+        rows, cols = key
+        y, x = np.mgrid[rows, cols]
+        return 2000.0 + 300.0 * np.sin(x / 90.0) * np.cos(y / 70.0)
+
+
+CRASHING_BUILD = """
+import os
+import sys
+
+import numpy as np
+
+from zarrscape.grid import Grid
+from zarrscape.store import Store
+
+
+class Crashing:
+    def __init__(self, values, reads_before_crash):
+        self.values = values
+        self.shape = values.shape
+        self.dtype = values.dtype
+        self.reads_left = reads_before_crash
+
+    def __getitem__(self, key):
+        self.reads_left -= 1
+        if self.reads_left < 0:
+            os._exit(1)  # like a power cut: no clean-up runs
+        return self.values[key]
+
+
+path, what, reads = sys.argv[1], sys.argv[2], int(sys.argv[3])
+y, x = np.mgrid[0:600, 0:520]
+values = 2000.0 + 300.0 * np.sin(x / 90.0) * np.cos(y / 70.0)
+grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (600, 520))
+if what == "base":
+    Store.create(path, base=(Crashing(values, reads), grid), tiles_per_shard=1, workers=1)
+else:
+    Store.open(path).add_layer("snow", Crashing(values / 1000, reads), workers=1)
+"""
+
+
+def run_a_build_that_crashes(path, what, reads_before_crash):
+    script = path.parent / "crashing_build.py"
+    script.write_text(CRASHING_BUILD)
+    finished = subprocess.run(
+        [sys.executable, str(script), str(path), what, str(reads_before_crash)], capture_output=True, check=False
+    )
+    return finished.returncode
 
 
 @pytest.fixture
@@ -167,29 +246,55 @@ def test_nodata_scale_offset_and_transform_shape_the_values(store):
     assert feet["recipe"]["transform"] == "python callable (not saved)"
 
 
-def test_a_build_that_stops_part_way_resumes_to_the_same_store(tmp_path, monkeypatch):
+def test_a_build_killed_part_way_through_a_level_resumes_to_the_same_store(tmp_path):
     values = terrain()
     finished = Store.create(tmp_path / "finished.zarr", base=(values, make_grid()), tiles_per_shard=1)
     finished.add_layer("snow", values / 1000)
-    interrupted = Store.create(tmp_path / "interrupted.zarr", base=(values, make_grid()), tiles_per_shard=1)
-    original_mark_done = _LayerBuilder._mark_done
-    blocks_written = []
-
-    def mark_done_then_crash(self, block_name):
-        original_mark_done(self, block_name)
-        blocks_written.append(block_name)
-        if len(blocks_written) == 4:
-            raise RuntimeError("power cut")
-
-    monkeypatch.setattr(_LayerBuilder, "_mark_done", mark_done_then_crash)
-    with pytest.raises(RuntimeError, match="power cut"):
-        interrupted.add_layer("snow", values / 1000, workers=1)
-    assert any("unfinished build" in problem for problem in interrupted.validate())
-    monkeypatch.setattr(_LayerBuilder, "_mark_done", original_mark_done)
+    interrupted_path = tmp_path / "interrupted.zarr"
+    Store.create(interrupted_path, base=(values, make_grid()), tiles_per_shard=1)
+    # 9 pieces: the scan reads all 9, then level 0 reads 4 and the process dies like a power cut
+    assert run_a_build_that_crashes(interrupted_path, "layer", reads_before_crash=13) == 1
+    progress = (interrupted_path / "_build" / "snow" / "progress.txt").read_text().splitlines()
+    assert progress == ["0 0 0", "0 0 256", "0 0 512", "0 256 0"]
+    # a half-written file left by a hard stop is cleared on resume
+    leftover = interrupted_path / "snow" / "0" / "c" / "1" / "1.3f2a.partial"
+    leftover.parent.mkdir(parents=True, exist_ok=True)
+    leftover.write_bytes(b"half")
+    interrupted = Store.open(interrupted_path)
+    assert any("rerun add_layer" in problem for problem in interrupted.validate())
     interrupted.add_layer("snow", values / 1000, workers=1)
     for level in range(3):
         assert np.array_equal(interrupted.read("snow", level), finished.read("snow", level), equal_nan=True)
+    assert np.array_equal(interrupted.read("snow", precise=True), finished.read("snow", precise=True))
+    assert not leftover.exists()
+    assert not (interrupted_path / "_build").exists()
     assert interrupted.validate() == []
+
+
+def test_a_create_killed_part_way_finishes_when_run_again(tmp_path):
+    path = tmp_path / "site.zarr"
+    assert run_a_build_that_crashes(path, "base", reads_before_crash=12) == 1
+    unfinished = Store.open(path)
+    assert unfinished.layers == []
+    assert any("rerun Store.create" in problem for problem in unfinished.validate())
+    with pytest.raises(ValueError, match="different settings; pass overwrite=True"):
+        Store.create(path, base=(terrain(), make_grid()), tiles_per_shard=2)
+    with pytest.raises(ValueError, match="different settings; pass overwrite=True"):
+        Store.create(path, base=(terrain(), make_grid()), tiles_per_shard=1, precision=0.5)
+    resumed = Store.create(path, base=(terrain(), make_grid()), tiles_per_shard=1)
+    uninterrupted = Store.create(tmp_path / "other.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    for level in range(3):
+        assert np.array_equal(resumed.read("base", level), uninterrupted.read("base", level), equal_nan=True)
+    assert resumed.ground == "base"
+    assert resumed.validate() == []
+
+
+def test_a_failure_stops_the_build_without_running_every_other_piece(tmp_path):
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    with pytest.raises(RuntimeError, match="disk unplugged"):
+        store.add_layer("snow", FailingValues(terrain() / 1000, reads_before_failing=11), workers=1)
+    progress = (store.path / "_build" / "snow" / "progress.txt").read_text().splitlines()
+    assert progress == ["0 0 0", "0 0 256"]
 
 
 def test_resuming_with_different_settings_is_refused_unless_starting_over(tmp_path, monkeypatch):
@@ -393,3 +498,269 @@ def test_helpers_for_arrays_and_leftover_folders(store, tmp_path):
     (keep / "note.txt").write_text("still here")
     _remove_if_empty(keep)
     assert keep.is_dir()
+
+
+def test_layer_names_that_could_touch_other_files_are_refused(store, tmp_path):
+    (tmp_path / "precious.txt").write_text("keep me")
+    for name in ("..", ".", "_build", "zarr.json", "zarrscape.json", "con", "Lpt1", "-snow", "snow/depth"):
+        with pytest.raises(ValueError, match="starts with a letter or digit"):
+            store.add_layer(name, np.ones((600, 520)))
+    assert (tmp_path / "precious.txt").read_text() == "keep me"
+    store.add_layer("snow", np.ones((600, 520)))
+    with pytest.raises(ValueError, match="exists already"):
+        store.add_layer("Snow", np.full((600, 520), 5.0))
+    with pytest.raises(ValueError, match="the base's key"):
+        store.add_layer("Base", np.ones((600, 520)))
+    assert store.read("snow", precise=True)[0, 0] == 1.0
+    assert store.validate() == []
+
+
+def test_a_resume_with_another_precise_choice_or_changed_values_is_refused(tmp_path):
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    with pytest.raises(RuntimeError):
+        store.add_layer("snow", FailingValues(terrain() / 1000, reads_before_failing=11), precise=False, workers=1)
+    with pytest.raises(ValueError, match="different settings; pass resume=False"):
+        store.add_layer("snow", terrain() / 1000, precise=True, workers=1)
+    changed = terrain() / 1000
+    changed[0, 0] = 99.0
+    with pytest.raises(ValueError, match="values changed since its unfinished build began; pass resume=False"):
+        store.add_layer("snow", changed, precise=False, workers=1)
+    store.add_layer("snow", changed, precise=False, resume=False)
+    assert store.read("snow")[0, 0] == pytest.approx(99.0, abs=1e-3)
+    assert store.validate() == []
+
+
+def test_pieces_inside_shards_give_exactly_the_same_store(tmp_path, monkeypatch):
+    whole_shards = Store.create(tmp_path / "whole.zarr", base=(terrain(), make_grid()), tiles_per_shard=2)
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    pieces = Store.create(tmp_path / "pieces.zarr", base=(terrain(), make_grid()), tiles_per_shard=2, workers=3)
+    for level in range(3):
+        assert np.array_equal(pieces.read("base", level), whole_shards.read("base", level), equal_nan=True)
+    assert np.array_equal(pieces.read("base", precise=True), terrain())
+    assert pieces.layers[0]["stats"] == whole_shards.layers[0]["stats"]
+
+
+def test_memory_stays_the_same_whatever_the_layer_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    monkeypatch.setattr(store_module, "SAMPLE_SIZE", 1000)
+    peaks = {}
+    for size in (512, 1536):
+        grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (size, size))
+        tracemalloc.start()
+        Store.create(tmp_path / f"{size}.zarr", base=(GeneratedValues(size), grid), tiles_per_shard=2, workers=1)
+        peaks[size] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    # 9 times the cells, about the same memory: one 256 x 256 piece at a time (a whole layer would be 19 MB)
+    assert peaks[1536] < 2 * peaks[512]
+    assert peaks[1536] < 15_000_000
+
+
+def test_default_workers_fit_in_half_the_memory(monkeypatch):
+    assert _total_memory() > 1_000_000_000
+    monkeypatch.setattr(store_module.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(store_module, "_total_memory", lambda: 64 * 1024**3)
+    assert _default_workers(4096) == 15
+    monkeypatch.setattr(store_module, "_total_memory", lambda: 4 * 1024**3)
+    assert _default_workers(4096) == 3
+    monkeypatch.setattr(store_module, "_total_memory", lambda: 1024**3)
+    assert _default_workers(4096) == 1
+    monkeypatch.setattr(store_module.os, "cpu_count", lambda: None)
+    assert _default_workers(256) == 1
+
+
+def test_phase_from_0_to_2_pi_is_wrapped_and_every_level_fits(store):
+    phase = np.mod(terrain() / 50.0, 2 * np.pi)
+    store.add_layer("phase", phase, kind="phase")
+    layer = next(layer for layer in store.layers if layer["key"] == "phase")
+    assert len(layer["levels"]) == 3
+    display = store.read("phase")
+    assert display.min() >= -np.pi - 1e-4 and display.max() <= np.pi + 1e-4
+    assert np.abs(np.exp(1j * display) - np.exp(1j * phase)).max() < 1e-4  # the same angles
+    precise = store.read("phase", precise=True)
+    inside = phase <= np.pi
+    assert np.array_equal(precise[inside], phase[inside])  # values already in -pi to pi stay exactly as they were
+    store.add_layer("phase_inside", phase - np.pi, kind="phase")
+    assert np.array_equal(store.read("phase_inside", precise=True), phase - np.pi)
+    assert store.validate() == []
+
+
+def test_categorical_values_must_be_whole_numbers(store):
+    codes = np.ones((600, 520))
+    codes[5, 5] = 1.5
+    with pytest.raises(ValueError, match=r"aren't whole numbers \(e.g. 1.5\)"):
+        store.add_layer("landcover", codes, kind="categorical")
+    assert not (store.path / "_build").exists()
+    assert store.validate() == []
+
+
+def test_an_integer_precise_copy_without_nodata_has_no_nodata_value(store):
+    codes = (np.round(terrain() / 100) % 3).astype("uint8")
+    store.add_layer("landcover", codes, kind="categorical")
+    layer = next(layer for layer in store.layers if layer["key"] == "landcover")
+    assert layer["precise"]["nodata"] is None
+    assert (store.read("landcover", precise=True) == 0).sum() == (codes == 0).sum()
+
+
+def test_numpy_numbers_are_accepted_everywhere(store, tmp_path):
+    counts = np.full((600, 520), 40, dtype="int32")
+    counts[0, 0] = -9999
+    store.add_layer(
+        "counts",
+        counts,
+        nodata=np.int64(-9999),
+        precision=np.float32(0.5),
+        scale=np.float64(1.0),
+        offset=np.float32(0.0),
+        range=(np.float32(0), np.float32(80)),
+    )
+    store.add_layer(
+        "landcover", np.ones((600, 520), dtype="uint8"), kind="categorical", classes={np.uint8(1): ("A", "#fff")}
+    )
+    reopened = Store.open(tmp_path / "site.zarr")
+    counts_layer = next(layer for layer in reopened.layers if layer["key"] == "counts")
+    assert counts_layer["range"] == [0.0, 80.0]
+    assert counts_layer["recipe"]["nodata"] == -9999
+    assert counts_layer["scale_factor"] == 0.5
+    assert np.isnan(reopened.read("counts")[0, 0])
+
+
+def test_a_failed_description_write_leaves_the_layer_unlisted(store, monkeypatch):
+    def broken_write():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_write_description", broken_write)
+    with pytest.raises(OSError, match="disk full"):
+        store.add_layer("snow", np.ones((600, 520)))
+    assert [layer["key"] for layer in store.layers] == ["base"]
+
+
+def test_arguments_are_checked_before_anything_is_written(store):
+    with pytest.raises(ValueError, match="coarsen must be 'auto' or one of"):
+        store.add_layer("snow", np.ones((600, 520)), coarsen="bogus")
+    with pytest.raises(ValueError, match="nodata -9999 can't occur in uint8"):
+        store.add_layer("snow", np.ones((600, 520), dtype="uint8"), nodata=-9999)
+    with pytest.raises(ValueError, match="nodata 2.5 can't occur in int16"):
+        store.add_layer("snow", np.ones((600, 520), dtype="int16"), nodata=2.5)
+    with pytest.raises(ValueError, match="date must be YYYY-MM-DD"):
+        store.add_layer("snow", np.ones((600, 520)), date="2021-W10-1")
+    with pytest.raises(ValueError, match="real YYYY-MM-DD date"):
+        store.add_layer("snow", np.ones((600, 520)), date="2021-02-30")
+    assert not (store.path / "_build").exists()
+    assert not (store.path / "snow").exists()
+
+
+def test_a_float_precise_copy_keeps_its_own_type_with_nodata_as_nan(store):
+    depth = np.full((600, 520), 1.25, dtype="float32")
+    depth[3, 4] = -9999.0
+    store.add_layer("depth", depth, nodata=-9999)
+    layer = next(layer for layer in store.layers if layer["key"] == "depth")
+    assert layer["precise"]["dtype"] == "float32"
+    precise = store.read("depth", precise=True)
+    assert precise.dtype == np.float32
+    assert np.isnan(precise[3, 4])
+    assert (precise[~np.isnan(precise)] == np.float32(1.25)).all()
+
+
+def test_a_zarr_array_is_read_block_by_block(store, tmp_path):
+    source = zarr.create_array(
+        store=str(tmp_path / "source.zarr"), shape=(600, 520), dtype="float64", chunks=(100, 100)
+    )
+    source[:] = terrain() / 1000
+    store.add_layer("snow", source)
+    assert np.array_equal(store.read("snow", precise=True), terrain() / 1000)
+
+
+def test_validate_reports_a_missing_precise_copy_and_levels_that_do_not_match_the_grid(store):
+    shutil.rmtree(store.path / "base" / "precise")
+    store._description["layers"][0]["levels"].pop()
+    problems = "\n".join(store.validate())
+    assert "layer 'base' precise copy: can't be opened" in problems
+    assert "layer 'base': levels listed as [[600, 520], [300, 260]], but its grid gives" in problems
+
+
+def test_overwrite_only_deletes_a_store_or_an_empty_folder(tmp_path):
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    (papers / "thesis.docx").write_text("years of work")
+    with pytest.raises(ValueError, match="isn't a zarrscape store, so it won't be deleted"):
+        Store.create(papers, base=(np.ones((10, 10)), make_grid(10, 10)), overwrite=True)
+    assert (papers / "thesis.docx").exists()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    Store.create(empty, base=(np.ones((10, 10)), make_grid(10, 10)), overwrite=True)
+    assert (empty / "zarrscape.json").is_file()
+    other_format = tmp_path / "other.zarr"
+    other_format.mkdir()
+    (other_format / "zarrscape.json").write_text(json.dumps({"zarrscape_format": "9.9", "layers": []}))
+    with pytest.raises(ValueError, match="already exists"):
+        Store.create(other_format, base=(np.ones((10, 10)), make_grid(10, 10)))
+
+
+def test_removed_layers_and_unfinished_builds_stay_out_of_the_consolidated_metadata(store):
+    store.add_layer("snow", np.ones((600, 520)))
+    store.remove_layer("snow")
+    with pytest.raises(RuntimeError):
+        store.add_layer("depth", FailingValues(terrain(), reads_before_failing=4), workers=1)
+    store.set_ground("base")  # any change refreshes the consolidated metadata
+    listed = json.loads((store.path / "zarr.json").read_text())["consolidated_metadata"]["metadata"]
+    assert not any(path.startswith(("snow", "_build")) for path in listed)
+    assert (store.path / "_build" / "depth").is_dir()
+
+
+def test_default_class_names_are_whole_numbers(store):
+    store.add_layer("ids", np.full((600, 520), 2_000_000, dtype="int32"), kind="categorical")
+    layer = next(layer for layer in store.layers if layer["key"] == "ids")
+    assert layer["classes"][0]["name"] == "2000000"
+
+
+def test_classes_are_counted_across_pieces_too(tmp_path):
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    rows, cols = np.mgrid[0:600, 0:520]
+    # under 50,000 classes in each 256 x 256 piece, but over 100,000 in the whole layer
+    codes = (rows * 520 + cols) % 50_000 + 50_000 * (rows // 256)
+    with pytest.raises(ValueError, match="more classes than int16 holds"):
+        store.add_layer("ids", codes, kind="categorical")
+
+
+def test_other_workers_stop_at_their_next_piece_after_a_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=2)
+    first_shard_failed = threading.Event()
+    second_shard_started = threading.Event()
+    reads = {}
+    values = terrain() / 1000
+
+    class OneShardFails:
+        shape = values.shape
+        dtype = values.dtype
+
+        def __getitem__(self, key):
+            rows, cols = key
+            corner = (rows.start, cols.start)
+            reads[corner] = reads.get(corner, 0) + 1
+            if reads[corner] == 2 and corner == (0, 512):
+                # the second shard's first piece (level 0): finish it only after the first shard has failed
+                second_shard_started.set()
+                first_shard_failed.wait(timeout=10)
+                time.sleep(1)
+            if reads[corner] == 2 and corner == (256, 0):
+                second_shard_started.wait(timeout=10)
+                first_shard_failed.set()
+                raise RuntimeError("disk unplugged")
+            return values[key]
+
+    with pytest.raises(RuntimeError, match="disk unplugged"):
+        store.add_layer("snow", OneShardFails(), workers=2)
+    progress = (store.path / "_build" / "snow" / "progress.txt").read_text().splitlines()
+    assert sorted(progress) == ["0 0 0", "0 0 256", "0 0 512"]
+
+
+def test_nested_lists_are_values_too(store):
+    store.add_layer("listed", [[1.5] * 520] * 600)
+    assert store.read("listed", precise=True).shape == (600, 520)
+
+
+def test_validate_ignores_stray_files_in_the_build_folder(store):
+    (store.path / "_build").mkdir()
+    (store.path / "_build" / "notes.txt").write_text("not a build")
+    assert store.validate() == []

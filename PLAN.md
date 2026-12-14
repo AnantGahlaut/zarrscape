@@ -201,7 +201,7 @@ Versioned as `"zarrscape_format": "0.1"`; written through zarr-python (>= 3.4).
   finest, then coarser). Every level is a power-of-two multiple of the base cell, or a list of cell sizes the user
   gave (as the AGU demo's 3 / 6 / 15 / 30 / 60 / 99 m LiDAR).
 - **Arrays:** int16, value = stored x `scale_factor` + `add_offset` (layer attributes); fill value -32768 = no
-  data (-32767 reserved for the viewer); `dimension_names` `["y", "x"]`.
+  data (-32767 reserved for the viewer); `dimension_names` `["y<n>", "x<n>"]` for level n (QUESTIONS Q6).
 - **Sharding:** the viewer's tile = a 256 x 256 inner chunk. Shards hold up to 64 x 64 tiles (16,384 x 16,384 cells),
   inner codecs `bytes` (little endian) + `gzip` (browsers decode it natively), index at the end of each shard with
   `crc32c`. A shard with no data is not written; an empty tile inside a shard has the empty index entry.
@@ -307,6 +307,11 @@ This replaces the mixed way of working agreed earlier the same day.
 | D16 | `nearest` coarsening | the first cell of the 2 x 2 group that has data (top-left first); `mode` ties go to the smaller value (Anant, 2026-12-13) |
 | D18 | The base's coordinates | always projected and in metres: `crs="auto"` = the local UTM zone; files in feet (e.g. State Plane) are reprojected to metres; a feet-based base CRS is an error; another metre-based CRS (e.g. Albers for continent-sized areas) may be chosen explicitly. Grids are north-up only; rotated or upside-down sources are reprojected by the readers (Anant, 2026-12-13) |
 | D17 | Existing Zarr data | existing Zarr arrays and xarray DataArrays (e.g. float64) are inputs in v0 (moved from v1) (Anant, 2026-12-13) |
+| D19 | "native" cells after a reprojection | when a source in degrees or feet is reprojected, its cell is GDAL's suggestion rounded down to a nice number (1, 2, 2.5 or 5 x 10^k: a 1 arc-second DEM at 44° N gives 26.87 m, so 25 m), and the grid's corners are snapped to whole cells, so stores of the same area line up. A source already in metres keeps its own cells and corners (Anant, 2026-12-13) |
+| D20 | `crs="auto"` on a file in feet | the local UTM zone, as for degrees (Anant, 2026-12-13) |
+| D21 | Height units | from the band's unit tag, then the vertical part of the CRS. Unknown = metres, except when the horizontal CRS is in feet: then an error asks for `vertical_units="m"` or `"ft"` (a feet DEM read as metres is 3.28 x too tall) (Anant, 2026-12-13) |
+| D22 | Workers | threads, not processes (works on Windows, `transform` functions work, GDAL and gzip run in parallel on threads). Each worker owns whole shards and works in 4096 x 4096 pieces (about 1 GB each, whatever the input size). Default: CPU count - 1, capped so the workers fit in half the RAM (Anant, 2026-12-13) |
+| D23 | Crop bounds | `bounds_crs="store"` (default), `"lonlat"` or any EPSG / WKT; never guessed from the numbers (Anant, 2026-12-13) |
 
 **Still to decide (before Dec 27):**
 

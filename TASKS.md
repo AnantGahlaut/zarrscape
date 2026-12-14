@@ -219,10 +219,12 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   `grid.scaled(k)`), `set_ground`, `remove_layer`, `describe`, `read`, `validate`, `open`.
 - Writes Zarr v3 through zarr-python:
   - int16 arrays with `chunks=(256, 256)`, `shards=(16384, 16384)`, gzip, crc32c index at the end;
-  - `dimension_names` `["y", "x"]`; `scale_factor`, `add_offset` and the cell size in each array's attributes.
+  - `dimension_names` `["y<n>", "x<n>"]` for level n (QUESTIONS Q6); `scale_factor`, `add_offset` and the cell
+    size in each array's attributes.
 - Writes and keeps up to date `zarrscape.json` (A3), plus zarr-python's consolidated metadata. Every write gets a
-  new `build` (`YYYYMMDD-HHMMSS`).
-- Pyramid levels: down until the whole level fits in one 256 x 256 tile, or the explicit `levels` list.
+  new `build` (`YYYYMMDD-HHMMSS.ffffff`, QUESTIONS Q6).
+- Pyramid levels: down until the whole level fits in one 256 x 256 tile (the explicit `levels` list moved to
+  WP4, QUESTIONS Q6).
 - `validate()`:
   - every level in zarrscape.json exists with the listed shape;
   - every array aligns with the base;
@@ -234,22 +236,27 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   - plain `zarr.open_group(path)` reads every level;
   - the precise copy keeps a float64 input exactly (`read(precise=True)` is bit-identical), and `precise=False`
     writes none;
-  - `xarray.open_zarr(path, group="base/0")` works;
+  - `xarray.open_zarr(path, group="base")` opens the base's levels (QUESTIONS Q6);
   - a test reads one tile's bytes straight from a shard file using only the A3 rules (offset, nbytes, gzip),
     which is the way the viewer will.
 
 ### WP4. readers.py (any GDAL file onto the base)
 - `Store.create(path, "dem.tif", ...)` and `add_layer(key, "file.tif" or URL, ...)` with every choice in A2:
-  - CRS `"auto"` → `Grid.utm_crs(...)` of the file's centre when the file is in degrees, else the file's own;
-  - resolution, bounds, band, nodata, units;
-  - vertical feet → metres for terrain;
+  - CRS `"auto"` → `Grid.utm_crs(...)` of the file's centre when the file is in degrees or feet (PLAN D20), else
+    the file's own;
+  - resolution (after a reprojection, "native" = GDAL's suggestion rounded down to a nice number, corners snapped
+    to whole cells, PLAN D19), bounds with `bounds_crs` (PLAN D23), band, nodata, units;
+  - vertical feet → metres for terrain (`vertical_units`, also on `add_layer`; an unknown height unit with a
+    horizontal CRS in feet is an error, PLAN D21);
   - scale, offset, transform;
   - resampling through `rasterio.warp.reproject` with the chosen method (`"auto"` = up/down rule from A4).
-- **Block-wise:** work one output shard (16,384²) at a time with `rasterio.windows`; memory stays under ~2 GB
-  whatever the input size.
-- **Parallel:** `workers=` processes (default: CPU count - 1), one shard each.
-- **Resumable:** a shard written completely is skipped on a rerun (`resume=True`). A crash mid-shard must not leave
-  a shard that looks complete; write to a temp name, then rename.
+- **Block-wise and parallel (PLAN D22):** readers return any block of the target grid on demand, reading only the
+  source cells that block needs; the WP3 builder's worker threads each own whole shards and work in 4096 x 4096
+  pieces, so each worker's memory stays about 1 GB whatever the input size.
+- **Resumable:** finished pieces are skipped on a rerun (`resume=True`), as in WP3; the recipe records the source
+  file's size and modification time, so a changed file is never resumed.
+- The explicit `levels` list (moved from WP3, QUESTIONS Q6): cell sizes that are whole multiples of level 0's,
+  each built from the finest earlier level that divides it.
 - Categorical files: read the GDAL colour table and category names when present into `classes`.
 - `phase-mean` going coarser isn't a GDAL method: reproject cos(phase) and sin(phase) with `average`, then take
   the angle (atan2).
