@@ -258,3 +258,52 @@ Review: a fresh reviewer found 14 problems and 8 nits; all fixed, among them:
 
 Try it:
 `.venv\Scripts\python -c "import zarrscape as zs; s = zs.Store.create('dem.zarr', 'my_dem_in_degrees.tif', overwrite=True); print(s.describe())"`
+
+## 2026-12-14 · WP5 examples.py · ✅
+Built: `src/zarrscape/examples.py` (PLAN D26-D28):
+- `synthetic(path)`: a made-up 4 km x 4 km mountain at 2 m in UTM 11N, the same every time: terrain from seven
+  hills with a lake at the flattest place (a flat surface, a smooth shore, no walls), snow depth on three dates
+  (deeper higher up and on north-facing slopes), a smoother biased "model" and its error, and five named land-cover
+  classes. About 20 s on the laptop plugged in (under 30 s on CI's machines), 47 MB;
+- `giant_scene_server()`: a local HTTP server for a 1,000 km x 1,000 km scene at 1 cm (20 levels) in the exact
+  store format, every tile made on request; tiles are stored gzip (level 0), so each shard index is arithmetic.
+  Index and tile requests take a few milliseconds; HTTP/1.1 with keep-alive, S3-like range handling, whole shards
+  streamed tile by tile. Terrain waves from 200 km to 5 cm fade in as the cells get fine enough; a `pattern` layer
+  shows each tile's level and edges for checking the viewer's tile engine;
+- `banner_summit(path)`: Banner Summit, Idaho: 3 m LiDAR terrain and the 15 March 2021 LiDAR snow depth (levels
+  3 / 6 / 15 / 30 / 60 / 99 m), the snow index from Landsat 8 (16 March) and Sentinel-2 (14 March), and
+  near-infrared from Sentinel-2 and NAIP. About 90 s and 120 MB. Sentinel-2 is read from the public archive on AWS
+  (only the Banner window, checked before anything is built); a store built part-way is finished by running it
+  again;
+- `download_banner_data()`: the bundle (90 MB, SHA-256 checked, each download in its own temporary file) into
+  zarrscape's cache folder; `cache_folder()`.
+
+Not yet: the bundle isn't uploaded anywhere (QUESTIONS.md Q7); until it is, `banner_summit` runs from a local copy
+(`data_folder=`), and the one slow internet test waits.
+
+Tests: 309 passed in the whole suite (+2 slow), coverage 99 %. Among them:
+- test_plain_zarr_reads_a_shard_downloaded_from_the_giant_scene (zarr-python decodes its bytes);
+- test_random_tiles_come_back_in_under_50_ms_exactly_as_made (levels 0, 10 and 19);
+- test_the_giant_scene_answers_like_cloud_storage (ranges, 404 / 416, CORS, a whole shard streamed);
+- test_the_synthetic_lake_is_flat_with_a_gentle_shore_and_no_walls;
+- test_snow_is_deeper_higher_up_on_north_slopes_and_grows_through_the_season;
+- test_banner_is_built_from_the_bundle_with_every_layer (a miniature bundle and a local stand-in for AWS);
+- test_a_banner_build_stopped_part_way_is_finished_by_running_it_again;
+- test_two_downloads_at_once_both_succeed_and_failures_leave_nothing_behind.
+
+CI: https://github.com/AnantGahlaut/zarrscape/actions/runs/49403297568, green on every job.
+
+Review: a fresh reviewer read every level of the giant scene with its own HTTP Zarr reader (0 mismatches), then
+found 10 problems and 13 nits; all fixed, among them:
+- the synthetic lake sat on a 200 m wall;
+- the Landsat snow index had holes over deep snow (shortwave infrared just below 0);
+- an unreachable Sentinel-2 failed after 65 s and left a store that couldn't be finished;
+- two downloads into the same cache collided on Windows;
+- the land cover had a precise copy (D26 says not);
+- malformed HTTP ranges got 416 instead of the whole file; a whole shard was built in memory;
+- an empty cache variable put the bundle in the current folder;
+- the giant scene's finest waves were below its storage step;
+- the NAIP near-infrared file had a dark edge without a nodata value.
+
+Try it:
+`.venv\Scripts\python -c "import zarrscape.examples as ex; print(ex.synthetic('site.zarr', overwrite=True).describe())"`
