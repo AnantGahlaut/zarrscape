@@ -42,6 +42,11 @@ include = ["src/zarrscape", "tests", "README.md", "LICENSE", "pyproject.toml"]
 testpaths = ["src", "tests"]
 markers = ["slow: takes more than 30 s (run with -m slow)"]
 addopts = "-ra --strict-markers --doctest-modules"   # docstring examples are tests too
+filterwarnings = [
+    # rasterio very rarely warns this from a worker thread while reprojecting arrays; the results are right (checked
+    # over 12,000 threaded reprojections against single-threaded ones, and by the any-worker-count test)
+    "ignore:Dataset has no geotransform:rasterio.errors.NotGeoreferencedWarning",
+]
 
 [tool.coverage.run]
 source = ["zarrscape"]

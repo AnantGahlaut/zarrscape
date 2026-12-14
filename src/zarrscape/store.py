@@ -39,6 +39,17 @@ from zarr.codecs import GzipCodec
 from zarrscape.grid import Grid
 from zarrscape.kinds import KindInfo, kind_info, pick_scale
 from zarrscape.pyramid import COARSEN_METHODS, NO_DATA, TILE_SIZE, coarsen, level_shapes, pack, stats, unpack
+from zarrscape.readers import (
+    MappedRaster,
+    Raster,
+    array_raster,
+    choose_resampling,
+    height_factor,
+    open_raster,
+    source_cell,
+)
+from zarrscape.readers import base_grid as choose_base_grid
+from zarrscape.readers import layer_grid as choose_layer_grid
 
 FORMAT_VERSION = "0.1"
 DESCRIPTION_FILE = "zarrscape.json"
@@ -47,6 +58,7 @@ BASE_KEY = "base"
 SAMPLE_SIZE = 1_000_000  # cells sampled for the colour statistics (min and max are exact)
 PIECE_SIZE = 4096  # a worker reads, packs and writes this many cells per side at a time
 BYTES_PER_PIECE_CELL = 40  # a worker's peak memory per cell of its piece (measured: about 32 bytes)
+STRIP_SOURCE_CELLS = 16_777_216  # explicit levels read the level below in strips of at most this many cells
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
 # folder names Windows can't use, whatever their case
@@ -82,7 +94,7 @@ class Values(Protocol):
         """Read the block ``key`` = (rows, cols) as an array."""
 
 
-Source = Values | tuple[Values, Grid]
+ValuesFunction = Callable[[NDArray[np.float64]], NDArray[np.float64]]
 
 
 class Store:
@@ -111,24 +123,31 @@ class Store:
     def create(
         cls,
         path: str | Path,
-        base: Source,
+        base: Any,
         *,
         base_kind: str = "terrain",
+        crs: Any = "auto",
+        resolution: Any = "native",
+        bounds: tuple[float, float, float, float] | None = None,
+        bounds_crs: Any = "store",
+        resampling: str = "auto",
+        band: int = 1,
+        nodata: Any = "file",
+        units: str | None = "file",
+        vertical_units: str = "file",
+        scale: float = 1.0,
+        offset: float = 0.0,
         title: str | None = None,
         overwrite: bool = False,
         tiles_per_shard: int = 64,
         compression_level: int = 6,
-        nodata: float | None = None,
-        units: str | None = None,
-        scale: float = 1.0,
-        offset: float = 0.0,
         precision: float | str = "auto",
         precise: bool = True,
-        transform: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
+        transform: ValuesFunction | None = None,
         label: str | None = None,
         workers: int | None = None,
     ) -> "Store":
-        """Make a new store with its base map.
+        """Make a new store with its base map (PLAN 1b).
 
         If a store at ``path`` was being created and stopped part-way (no layers yet), calling ``create`` again with
         the same arguments finishes it.
@@ -137,13 +156,36 @@ class Store:
         ----------
         path : str or Path
             The store's folder (by convention ending in ``.zarr``).
-        base : (array, Grid)
-            The base map and its grid. The grid must be projected, in metres, with square cells (PLAN D18); every
-            later layer lines up with it.
+        base
+            The base map: a path or URL any GDAL driver opens (GeoTIFF, COG, NetCDF, .img, VRT, ...), a Zarr array
+            (path or ``zarr.Array``) or 2D xarray ``DataArray`` with a CRS, or ``(array, Grid)``.
         base_kind : str, default "terrain"
             The base's kind. A terrain base becomes the 3D ground.
-        title : str, optional
-            A title for the viewer.
+        crs : default "auto"
+            The store's CRS, always projected in metres (PLAN D18): "auto" = the file's own when it is in metres,
+            else the local UTM zone (degrees and feet, PLAN D20); "native" = the file's own; or any EPSG code / WKT.
+        resolution : default "native"
+            The base's cell size: "native" (the file's own; after a reprojection, GDAL's suggestion rounded down to
+            1, 2, 2.5 or 5 x 10^n m, PLAN D19), metres, ``"2x"`` (coarser than native) or ``"1/2"`` (finer).
+        bounds : (xmin, ymin, xmax, ymax), optional
+            Crop to this area, in ``bounds_crs``.
+        bounds_crs : default "store"
+            The CRS of ``bounds``: "store" (the store's CRS), "lonlat", or any EPSG code / WKT (PLAN D23).
+        resampling : str, default "auto"
+            How the file is mapped onto the base grid when it moves (section 1c): "auto" (bilinear going finer,
+            average going coarser; nearest / mode for categories) or any GDAL method name.
+        band : int, default 1
+            Which band of a multi-band file.
+        nodata : default "file"
+            The value meaning "no data": "file" (the file's own), a number, or None (none). NaN always means no data.
+        units : str, default "file"
+            The values' units (a label): "file" = the file's unit tag, else the kind's. Terrain is always metres.
+        vertical_units : str, default "file"
+            Terrain only: the height unit ("m", "ft", "us-ft", ...); heights in feet become metres. "file" reads
+            the band's unit tag or the vertical CRS; when neither says and the map is in feet, it is an error
+            (PLAN D21).
+        scale, offset, title, precision, precise, transform, label, workers
+            As in :meth:`add_layer`; ``title`` is shown by the viewer.
         overwrite : bool, default False
             Replace an existing zarrscape store (or an empty folder) at ``path``; otherwise that is an error. Any
             other folder is never deleted.
@@ -151,8 +193,6 @@ class Store:
             Tiles per shard side (a power of two): 64 gives 16,384-cell shards. Smaller shards mean more files.
         compression_level : int, default 6
             gzip level, 1 (fast, larger) to 9 (slow, smaller).
-        nodata, units, scale, offset, precision, precise, transform, label, workers
-            As in :meth:`add_layer`.
 
         Returns
         -------
@@ -161,74 +201,115 @@ class Store:
         Raises
         ------
         ValueError
-            For a base grid that isn't projected metres with square cells, an existing store without ``overwrite``
-            (or a folder that isn't a store), or a bad ``tiles_per_shard`` or ``compression_level``.
+            For a base without a CRS, a CRS that isn't projected metres, a bad resolution or resampling, an existing
+            store without ``overwrite`` (or a folder that isn't a store), a bad ``tiles_per_shard`` or
+            ``compression_level``, or the errors of :meth:`add_layer`.
         """
         store_path = Path(path)
-        _, base_grid = _array_and_grid(base, None)
-        _check_base_grid(base_grid)
         if tiles_per_shard < 1 or tiles_per_shard & (tiles_per_shard - 1):
             raise ValueError(f"tiles_per_shard must be a power of two (1, 2, 4, ..., 64), got {tiles_per_shard}")
         if not 1 <= compression_level <= 9:
             raise ValueError(f"compression_level must be 1 to 9, got {compression_level}")
-        description = _unfinished_creation(store_path) if not overwrite else None
-        if description is not None:
-            # a create that stopped part-way: finish it with the same settings
-            if (
-                description["tiles_per_shard"] != tiles_per_shard
-                or description["compression_level"] != compression_level
-                or Grid.from_json(description["base"]["grid"]) != base_grid
-            ):
-                raise ValueError(
-                    f"{store_path} is an unfinished store made with different settings; pass overwrite=True to start "
-                    "over"
-                )
-        else:
-            if store_path.exists():
-                if not overwrite:
-                    raise ValueError(f"{store_path} already exists; pass overwrite=True to replace it")
-                _check_deletable(store_path)
-                shutil.rmtree(store_path)
-            zarr.open_group(store_path, mode="w", zarr_format=3)
-            description = {
-                "zarrscape_format": FORMAT_VERSION,
-                "build": _new_build(),
-                "title": title,
-                "crs": {"epsg": base_grid.to_json()["epsg"], "wkt": base_grid.to_json()["crs_wkt"]},
-                "base": {
-                    "transform": list(base_grid.transform),
-                    "shape": list(base_grid.shape),
-                    "grid": base_grid.to_json(),
-                },
-                "ground": None,
-                "tile_size": TILE_SIZE,
-                "tiles_per_shard": tiles_per_shard,
-                "compression_level": compression_level,
-                "layers": [],
+        raster = open_raster(base, band=band)
+        if raster is None:
+            raise ValueError(
+                "the base needs its place on Earth: a file GDAL opens, (array, Grid), or a Zarr array or xarray "
+                "DataArray with a CRS"
+            )
+        try:
+            _set_nodata(raster, nodata)
+            base_grid, notes = choose_base_grid(
+                raster, crs=crs, resolution=resolution, bounds=bounds, bounds_crs=bounds_crs
+            )
+            _check_base_grid(base_grid)
+            info = kind_info(base_kind)
+            method, notes["resampling"] = choose_resampling(
+                resampling, info, source_cell(raster, base_grid.crs), base_grid.cell[0]
+            )
+            mapped = MappedRaster(raster, base_grid, method)
+            description = _unfinished_creation(store_path) if not overwrite else None
+            if description is not None:
+                # a create that stopped part-way: finish it with the same settings
+                if (
+                    description["tiles_per_shard"] != tiles_per_shard
+                    or description["compression_level"] != compression_level
+                    or Grid.from_json(description["base"]["grid"]) != base_grid
+                ):
+                    raise ValueError(
+                        f"{store_path} is an unfinished store made with different settings; pass overwrite=True to "
+                        "start over"
+                    )
+            else:
+                if store_path.exists():
+                    if not overwrite:
+                        raise ValueError(f"{store_path} already exists; pass overwrite=True to replace it")
+                    _check_deletable(store_path)
+                    shutil.rmtree(store_path)
+                zarr.open_group(store_path, mode="w", zarr_format=3)
+                description = {
+                    "zarrscape_format": FORMAT_VERSION,
+                    "build": _new_build(),
+                    "title": title,
+                    "crs": {"epsg": base_grid.to_json()["epsg"], "wkt": base_grid.to_json()["crs_wkt"]},
+                    "base": {
+                        "transform": list(base_grid.transform),
+                        "shape": list(base_grid.shape),
+                        "grid": base_grid.to_json(),
+                    },
+                    "ground": None,
+                    "tile_size": TILE_SIZE,
+                    "tiles_per_shard": tiles_per_shard,
+                    "compression_level": compression_level,
+                    "layers": [],
+                }
+            store = cls(store_path, description)
+            store._write_description()
+            arguments = {
+                "source": _rebuildable(base),
+                "base_kind": base_kind,
+                "crs": _plain(crs),
+                "resolution": _plain(resolution),
+                "bounds": None if bounds is None else [float(number) for number in bounds],
+                "bounds_crs": _plain(bounds_crs),
+                "resampling": resampling,
+                "band": band,
+                "nodata": _plain(nodata),
+                "units": units,
+                "vertical_units": vertical_units,
+                "scale": _plain(scale),
+                "offset": _plain(offset),
+                "precision": _plain(precision),
+                "precise": precise,
+                "transform": transform is not None,
+                "label": label,
             }
-        store = cls(store_path, description)
-        store._write_description()
-        store._add(
-            BASE_KEY,
-            base,
-            kind=base_kind,
-            date=None,
-            coarsen_method="auto",
-            classes=None,
-            colormap=None,
-            colour_range=None,
-            nodata=nodata,
-            units=units,
-            scale=scale,
-            offset=offset,
-            precision=precision,
-            precise=precise,
-            transform=transform,
-            label=label or "Base",
-            workers=workers,
-            resume=True,
-            restart_hint="pass overwrite=True to start over",
-        )
+            store._add(
+                BASE_KEY,
+                mapped,
+                raster=raster,
+                kind=base_kind,
+                date=None,
+                coarsen_method="auto",
+                levels="auto",
+                classes=None,
+                colormap=None,
+                colour_range=None,
+                units=units,
+                vertical_units=vertical_units,
+                scale=scale,
+                offset=offset,
+                precision=precision,
+                precise=precise,
+                transform=transform,
+                label=label or "Base",
+                workers=workers,
+                resume=True,
+                restart_hint="pass overwrite=True to start over",
+                notes=notes,
+                arguments=arguments,
+            )
+        finally:
+            raster.close()
         if base_kind == "terrain":
             store.set_ground(BASE_KEY)
         return store
@@ -296,26 +377,31 @@ class Store:
     def add_layer(
         self,
         key: str,
-        source: Source,
+        source: Any,
         *,
         kind: str = "continuous",
-        date: str | None = None,
+        resolution: Any = "base",
+        resampling: str = "auto",
         coarsen: str = "auto",
+        levels: Any = "auto",
         classes: dict[float, tuple[str, str]] | None = None,
         colormap: str | None = None,
         range: tuple[float, float] | None = None,  # the plan's name for it, though it hides Python's range here
-        nodata: float | None = None,
-        units: str | None = None,
+        date: str | None = None,
+        band: int = 1,
+        nodata: Any = "file",
+        units: str | None = "file",
+        vertical_units: str = "file",
         scale: float = 1.0,
         offset: float = 0.0,
         precision: float | str = "auto",
         precise: bool = True,
-        transform: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
+        transform: ValuesFunction | None = None,
         label: str | None = None,
         workers: int | None = None,
         resume: bool = True,
     ) -> None:
-        """Add a layer on top of the base.
+        """Add a layer on top of the base (PLAN 1b).
 
         Parameters
         ----------
@@ -323,105 +409,165 @@ class Store:
             The layer's name: a letter or digit, then letters, digits, ``_`` and ``-``. Names are compared without
             regard to case (``Snow`` and ``snow`` are the same layer). With a ``date``, it is stored as
             ``key@YYYY-MM-DD``, and layers sharing a name get a date picker in the viewer.
-        source : array or (array, Grid)
-            The values: a NumPy array, a ``zarr.Array`` (read block by block), or anything 2D that slices like one.
-            An array alone is on the base grid; with a grid, the grid must line up with the base (the same top-left
-            corner, cells a whole number of times, or 1 / a whole number of times, as wide) and lie inside it.
+        source
+            A path or URL any GDAL driver opens, a Zarr array (path or ``zarr.Array``) or 2D xarray ``DataArray`` with
+            a CRS, or ``(array, Grid)``: it is mapped onto the base grid (any CRS, any cells). An array without a
+            CRS (NumPy, or a ``zarr.Array`` without one) must already be on the base grid. Everything is read block
+            by block.
         kind : str, default "continuous"
             terrain, continuous, difference, coherence, fraction, phase or categorical; it sets the defaults. Phase
             values outside -pi to pi are wrapped into that range (the same angles). Categorical values must be
             whole numbers.
-        date : str, optional
-            ``YYYY-MM-DD``.
+        resolution : default "base"
+            The layer's cell size: "base"; "native" (the base's multiple or fraction nearest the source's own);
+            metres (the base's cell times or divided by a whole number); ``"2x"`` or ``"1/4"`` of the base.
+        resampling : str, default "auto"
+            How the source is mapped onto the layer's grid: "auto" (the kind's method for finer or coarser cells), any
+            GDAL method name, or "phase-mean". Ignored when the source's cells already are the layer's.
         coarsen : str, default "auto"
             How coarser levels are made (``zarrscape.pyramid.COARSEN_METHODS``); "auto" = the kind's.
+        levels : default "auto"
+            The pyramid: "auto" (cells twice as wide each level, down to one tile) or a list of cell sizes in metres,
+            starting with the layer's own and each a whole multiple of it, e.g. ``[3, 6, 15, 30, 60, 99]``. Each
+            listed level is made from level 0's full-precision values by ``coarsen``.
         classes : dict, optional
-            Categorical: ``{value: (name, colour)}``; default: the values found, in a 20-colour palette.
+            Categorical: ``{value: (name, colour)}``; default: the file's colour table and category names, else the
+            values found in a 20-colour palette.
         colormap : str, optional
             The colour scale; default: the kind's.
         range : tuple of float, optional
             The colour range; default: the kind's fixed range, else the 2nd to 98th percentile (symmetric about 0
             for differences).
-        nodata : float, optional
-            A value in the array meaning "no data" (NaN always means no data). For integer arrays it must be a
-            whole number the array's type can hold.
-        units : str, optional
-            The values' units; default: the kind's.
+        date : str, optional
+            ``YYYY-MM-DD``.
+        band : int, default 1
+            Which band of a multi-band file.
+        nodata : default "file"
+            The value meaning "no data": "file" (the source's own), a number, or None (none). For integer values it
+            must be a whole number their type can hold. NaN always means no data.
+        units : str, default "file"
+            The values' units (a label): "file" = the source's unit tag, else the kind's. Terrain is always metres.
+        vertical_units : str, default "file"
+            Terrain only: the height unit, as in :meth:`create`.
         scale, offset : float
-            ``value = array value * scale + offset``, applied first.
+            ``value = source value * scale + offset``, applied after the height unit and before ``transform``.
         precision : float or "auto"
             The int16 step for the display tiles (``zarrscape.kinds.pick_scale``).
         precise : bool, default True
-            Keep a full-precision copy of level 0 (PLAN D14): the array's own values and type when ``scale``,
-            ``offset`` and ``transform`` don't change them, else float64.
+            Keep a full-precision copy of level 0 (PLAN D14): the source's own values and type when nothing changes
+            them (an exact copy, or a method that keeps source values), else floats.
         transform : callable, optional
             A function applied to every block of values (after ``scale`` and ``offset``); it isn't saved with the
-            store.
+            store, so a rebuild needs it again.
         label : str, optional
             The name the viewer shows; default: ``key``.
         workers : int, optional
             Threads building at the same time; default: the CPU count - 1, as many as fit in half the memory.
         resume : bool, default True
-            Continue a build of this layer that stopped part-way (it must have the same settings and values);
-            False starts it over.
+            Continue a build of this layer that stopped part-way (it must have the same settings, source file and
+            values); False starts it over.
 
         Raises
         ------
         ValueError
-            For a bad key or date, a key that exists already (use :meth:`remove_layer` first), a grid that doesn't
-            line up with the base or reaches outside it, a bad coarsen method, nodata or precision, values that
-            changed since an unfinished build, or the errors of ``zarrscape.kinds.pick_scale``.
+            For a bad key or date, a key that exists already (use :meth:`remove_layer` first), a source without a
+            CRS that isn't the base's shape, a source that doesn't overlap the base, a bad resolution, resampling,
+            coarsen method, nodata or precision, an unknown height unit with a map in feet, values that changed since
+            an unfinished build, or the errors of ``zarrscape.kinds.pick_scale``.
         """
         if key.lower() == BASE_KEY:
             raise ValueError(f"{BASE_KEY!r} is the base's key; choose another name")
-        self._add(
-            key,
-            source,
-            kind=kind,
-            date=date,
-            coarsen_method=coarsen,
-            classes=classes,
-            colormap=colormap,
-            colour_range=range,
-            nodata=nodata,
-            units=units,
-            scale=scale,
-            offset=offset,
-            precision=precision,
-            precise=precise,
-            transform=transform,
-            label=label,
-            workers=workers,
-            resume=resume,
-            restart_hint="pass resume=False to start over",
-        )
+        raster = open_raster(source, band=band)
+        if raster is None:
+            raster = array_raster(_plain_array(source, self._grid), self._grid)
+        try:
+            _set_nodata(raster, nodata)
+            info = kind_info(kind)
+            grid, resolution_note = choose_layer_grid(raster, self._grid, resolution=resolution)
+            method, resampling_note = choose_resampling(
+                resampling, info, source_cell(raster, self._grid.crs), grid.cell[0]
+            )
+            arguments = {
+                "source": _rebuildable(source),
+                "kind": kind,
+                "resolution": _plain(resolution),
+                "resampling": resampling,
+                "coarsen": coarsen,
+                "levels": levels if isinstance(levels, str) else [float(_plain(cell)) for cell in levels],
+                "classes": None
+                if classes is None
+                else [[float(value), str(name), str(colour)] for value, (name, colour) in classes.items()],
+                "colormap": colormap,
+                "range": None if range is None else [float(range[0]), float(range[1])],
+                "date": date,
+                "band": band,
+                "nodata": _plain(nodata),
+                "units": units,
+                "vertical_units": vertical_units,
+                "scale": _plain(scale),
+                "offset": _plain(offset),
+                "precision": _plain(precision),
+                "precise": precise,
+                "transform": transform is not None,
+                "label": label,
+            }
+            self._add(
+                key,
+                MappedRaster(raster, grid, method),
+                raster=raster,
+                kind=kind,
+                date=date,
+                coarsen_method=coarsen,
+                levels=levels,
+                classes=classes,
+                colormap=colormap,
+                colour_range=range,
+                units=units,
+                vertical_units=vertical_units,
+                scale=scale,
+                offset=offset,
+                precision=precision,
+                precise=precise,
+                transform=transform,
+                label=label,
+                workers=workers,
+                resume=resume,
+                restart_hint="pass resume=False to start over",
+                notes={"resolution": resolution_note, "resampling": resampling_note},
+                arguments=arguments,
+            )
+        finally:
+            raster.close()
 
     def _add(
         self,
         name: str,
-        source: Source,
+        values: MappedRaster,
         *,
+        raster: Raster,
         kind: str,
         date: str | None,
         coarsen_method: str,
+        levels: Any,
         classes: dict[float, tuple[str, str]] | None,
         colormap: str | None,
         colour_range: tuple[float, float] | None,
-        nodata: float | None,
         units: str | None,
+        vertical_units: str,
         scale: float,
         offset: float,
         precision: float | str,
         precise: bool,
-        transform: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None,
+        transform: ValuesFunction | None,
         label: str | None,
         workers: int | None,
         resume: bool,
         restart_hint: str,
+        notes: dict[str, Any],
+        arguments: dict[str, Any],
     ) -> None:
-        """Build one layer (the base or any other) and list it in the description."""
+        """Build one layer (the base or any other) from a mapped source and list it in the description."""
         # NumPy numbers (np.float32(0.5), np.int64(-9999)) become plain Python numbers, so zarrscape.json can hold them
-        nodata = _plain(nodata)
         scale = _plain(scale)
         offset = _plain(offset)
         precision = _plain(precision)
@@ -439,14 +585,23 @@ class Store:
             raise ValueError(f"scale and offset must be finite, got {scale} and {offset}")
         # check the precision now, before anything is written (pick_scale raises for a bad one)
         pick_scale(np.array([0.0]), kind, precision)
-        values, layer_grid = _array_and_grid(source, self._grid)
+        layer_grid = values.target
         factor = self._grid.factor_to(layer_grid)
         _check_inside(layer_grid, self._grid)
+        level_cells = _level_cells(levels, layer_grid.cell[0])
+        if kind == "terrain":
+            metres_per_unit, height_note = height_factor(raster, vertical_units)
+            layer_units: str | None = "m"
+        else:
+            metres_per_unit, height_note = 1.0, None
+            layer_units = raster.units if units == "file" else units
+        layer_units = layer_units or info.units
+        total_scale = metres_per_unit * scale
+        block_nodata = values.nodata
         source_dtype = np.dtype(values.dtype)
-        _check_nodata(nodata, source_dtype)
-        values_unchanged = scale == 1.0 and offset == 0.0 and transform is None
-        # the precise copy keeps the source's own values and type, unless scale, offset or transform change them
-        # (a phase layer's integers may be wrapped, so they become floats too)
+        values_unchanged = total_scale == 1.0 and offset == 0.0 and transform is None
+        # the precise copy keeps the source's own values and type, unless scale, offset, height unit or transform
+        # change them (a phase layer's integers may be wrapped, so they become floats too)
         keeps_source_type = np.issubdtype(source_dtype, np.floating) or kind != "phase"
         if not precise:
             precise_dtype = None
@@ -456,11 +611,11 @@ class Store:
             precise_dtype = np.dtype("float64")
 
         def prepare(block: NDArray[Any]) -> NDArray[np.float64]:
-            """Turn source values into layer values: no data to NaN, then scale, offset and the transform."""
+            """Turn source values into layer values: no data to NaN, then metres, scale, offset and the transform."""
             numbers = np.asarray(block, dtype=np.float64)
-            if nodata is not None:
-                numbers = np.where(numbers == nodata, np.nan, numbers)
-            numbers = numbers * scale + offset
+            if block_nodata is not None:
+                numbers = np.where(numbers == block_nodata, np.nan, numbers)
+            numbers = numbers * total_scale + offset
             if transform is not None:
                 numbers = np.asarray(transform(numbers), dtype=np.float64)
                 if numbers.shape != block.shape:
@@ -472,13 +627,19 @@ class Store:
                     numbers = np.where(outside, np.remainder(numbers + math.pi, 2 * math.pi) - math.pi, numbers)
             return numbers
 
+        # what decides the layer's values (a resumed build must match it)
         recipe = {
-            "source": "array",
+            "source": raster.name,
+            "source_file": raster.identity,
+            "band": arguments["band"],
+            **notes,
             "kind": kind,
             "coarsen": method,
+            "levels": "auto" if level_cells is None else level_cells,
             "cell": layer_grid.cell[0],
             "precision": precision,
-            "nodata": nodata,
+            "nodata": raster.nodata,
+            "vertical_units": height_note,
             "scale": scale,
             "offset": offset,
             "transform": "python callable (not saved)" if transform is not None else None,
@@ -493,7 +654,8 @@ class Store:
             method=method,
             precision=precision,
             precise_dtype=precise_dtype,
-            nodata=nodata,
+            nodata=block_nodata,
+            level_cells=level_cells,
             recipe=recipe,
             workers=workers,
             restart_hint=restart_hint,
@@ -506,13 +668,13 @@ class Store:
                 "date": date,
                 "kind": kind,
                 "label": label or name,
-                "units": units if units is not None else info.units,
+                "units": layer_units,
                 "factor_to_base": str(factor),
-                "recipe": recipe,
+                "recipe": {**recipe, "arguments": arguments},
             }
         )
         layer["colormap"] = colormap or info.colormap
-        layer["classes"] = _class_list(classes, builder.class_values) if kind == "categorical" else None
+        layer["classes"] = _class_list(classes, builder.class_values, raster.classes) if kind == "categorical" else None
         layer["range"] = list(colour_range) if colour_range is not None else _default_range(info, layer["stats"])
         self._description["layers"].append(layer)
         try:
@@ -637,10 +799,10 @@ class Store:
         problems: list[str] = []
         key = layer["key"]
         layer_grid = Grid.from_json(layer["grid"])
-        expected_shapes = [list(shape) for shape in level_shapes(layer_grid.shape)]
-        listed_shapes = [level["shape"] for level in layer["levels"]]
-        if listed_shapes != expected_shapes:
-            problems.append(f"layer {key!r}: levels listed as {listed_shapes}, but its grid gives {expected_shapes}")
+        expected = _expected_levels(layer_grid, layer["recipe"].get("levels", "auto"))
+        listed = [(level["cell"], level["shape"]) for level in layer["levels"]]
+        if listed != expected:
+            problems.append(f"layer {key!r}: levels (cell, shape) listed as {listed}, but its grid gives {expected}")
         arrays = [(f"level {number}", level, "int16") for number, level in enumerate(layer["levels"])]
         if layer["precise"] is not None:
             arrays.append(("precise copy", layer["precise"], layer["precise"]["dtype"]))
@@ -748,6 +910,7 @@ class _LayerBuilder:
         precision: float | str,
         precise_dtype: np.dtype[Any] | None,
         nodata: float | None,
+        level_cells: list[float] | None,
         recipe: dict[str, Any],
         workers: int | None,
         restart_hint: str,
@@ -766,12 +929,20 @@ class _LayerBuilder:
         self.recipe = recipe
         self.restart_hint = restart_hint
         self.shard_size = store._description["tiles_per_shard"] * TILE_SIZE
-        self.piece_size = min(PIECE_SIZE, self.shard_size)
+        self.piece_size: int = min(PIECE_SIZE, self.shard_size)
         self.workers = workers or _default_workers(self.piece_size)
         self.compression_level = store._description["compression_level"]
         self.build_folder = store.path / BUILD_FOLDER / key
         self.class_values: list[float] = []
         self.progress_lock = threading.Lock()
+        # each level's cells, as a whole multiple of level 0's: 1, 2, 4, ... (auto) or the user's list
+        self.explicit_levels = level_cells is not None
+        if level_cells is None:
+            self.factors = [2**number for number in range(len(level_shapes(layer_grid.shape)))]
+        else:
+            self.factors = [round(cell / level_cells[0]) for cell in level_cells]
+        rows, cols = layer_grid.shape
+        self.shapes = [(math.ceil(rows / factor), math.ceil(cols / factor)) for factor in self.factors]
 
     def build(self, resume: bool) -> dict[str, Any]:
         """Run the whole build and return the layer's description (without the user-facing fields)."""
@@ -791,16 +962,18 @@ class _LayerBuilder:
                 _remove_if_empty(self.store.path / BUILD_FOLDER)
             raise
         self.class_values = class_values
-        shapes = level_shapes(self.layer_grid.shape)
+        shapes = self.shapes
         # the consolidated metadata is a snapshot from before this layer's arrays existed: read the folder itself
         root = zarr.open_group(self.store.path, mode="a", zarr_format=3, use_consolidated=False)
         level_paths = [f"{self.key}/{number}" for number in range(len(shapes))]
         for number, shape in enumerate(shapes):
-            self._array(root, level_paths[number], shape, "int16", NO_DATA, number, scale, offset)
+            cell = self.layer_grid.cell[0] * self.factors[number]
+            self._array(root, level_paths[number], shape, "int16", NO_DATA, number, cell, scale, offset)
         precise_entry = None
         if self.precise_dtype is not None:
             precise_fill = _precise_fill(self.precise_dtype, self.nodata)
-            self._array(root, f"{self.key}/precise", shapes[0], self.precise_dtype, precise_fill, 0, 1.0, 0.0)
+            cell = self.layer_grid.cell[0]
+            self._array(root, f"{self.key}/precise", shapes[0], self.precise_dtype, precise_fill, 0, cell, 1.0, 0.0)
             integer_nodata = np.issubdtype(self.precise_dtype, np.integer) and self.nodata is not None
             precise_entry = {
                 "path": f"{self.key}/precise",
@@ -809,8 +982,13 @@ class _LayerBuilder:
                 "shape": list(shapes[0]),
                 "nodata": precise_fill if integer_nodata else None,
             }
-        for number, shape in enumerate(shapes):
-            self._write_level(root, number, shape, level_paths, shapes, scale, offset)
+        if self.explicit_levels:
+            self._write_level(root, 0, shapes[0], level_paths, shapes, scale, offset)
+            for number in range(1, len(shapes)):
+                self._write_explicit_level(root, number, level_paths[number], scale, offset)
+        else:
+            for number, shape in enumerate(shapes):
+                self._write_level(root, number, shape, level_paths, shapes, scale, offset)
         shutil.rmtree(self.build_folder, ignore_errors=True)
         _remove_if_empty(self.store.path / BUILD_FOLDER)
         summary = stats(sample)
@@ -823,7 +1001,11 @@ class _LayerBuilder:
             "stats": summary,
             "grid": self.layer_grid.to_json(),
             "levels": [
-                {"path": level_paths[number], "cell": self.layer_grid.level(number).cell[0], "shape": list(shape)}
+                {
+                    "path": level_paths[number],
+                    "cell": self.layer_grid.cell[0] * self.factors[number],
+                    "shape": list(shape),
+                }
                 for number, shape in enumerate(shapes)
             ],
             "precise": precise_entry,
@@ -913,6 +1095,8 @@ class _LayerBuilder:
 
         def scan_piece(piece: tuple[slice, slice]) -> _PieceScan:
             rows, cols = piece
+            if not self._piece_has_data(0, rows, cols):
+                return _PieceScan(math.inf, -math.inf, 0, np.array([], dtype=np.float64), set())
             block = self.prepare(np.asarray(self.values[rows, cols]))
             if np.isinf(block).any():
                 raise ValueError(f"layer {self.key!r} contains infinity; use NaN or nodata for no data")
@@ -962,6 +1146,7 @@ class _LayerBuilder:
         dtype: Any,
         fill: Any,
         level: int,
+        cell: float,
         scale: float,
         offset: float,
     ) -> None:
@@ -977,23 +1162,28 @@ class _LayerBuilder:
             compressors=GzipCodec(level=self.compression_level),
             fill_value=fill,
             dimension_names=(f"y{level}", f"x{level}"),
-            attributes={"scale_factor": scale, "add_offset": offset, "cell": self.layer_grid.level(level).cell[0]},
+            attributes={"scale_factor": scale, "add_offset": offset, "cell": cell},
             config={"write_empty_chunks": False},
         )
 
     def _temporary(self, level: int, shape: tuple[int, int]) -> zarr.Array[Any]:
-        """Open (or make) the full-precision values of a level, kept until the next level is built from them.
+        """Open (or make) the full-precision values of a level, kept until the levels made from them are built.
 
         They are a separate Zarr array inside ``_build/``, outside the store's hierarchy, so Zarr's consolidated
-        metadata never lists them. One chunk holds exactly one coarsened piece, so no two workers share a chunk.
+        metadata never lists them. One chunk holds exactly what one piece writes (a coarsened piece for the usual
+        pyramid, the piece itself for explicit levels), so no two workers share a chunk.
         """
         path = self.build_folder / f"level{level}"
         if (path / "zarr.json").is_file():
             return zarr.open_array(store=str(path), mode="r+")
-        chunk = self.piece_size // 2
+        chunk = self._temporary_chunk()
         return zarr.create_array(
             store=str(path), shape=shape, dtype="float64", chunks=(chunk, chunk), fill_value=np.nan
         )
+
+    def _temporary_chunk(self) -> int:
+        """Give the chunk size of the temporary full-precision levels."""
+        return self.piece_size if self.explicit_levels else self.piece_size // 2
 
     def _write_level(
         self,
@@ -1009,7 +1199,11 @@ class _LayerBuilder:
         display = _get_array(root, level_paths[number])
         precise = _get_array(root, f"{self.key}/precise") if self.precise_dtype is not None and number == 0 else None
         has_next = number + 1 < len(shapes)
-        next_values = self._temporary(number + 1, shapes[number + 1]) if has_next else None
+        if self.explicit_levels:
+            # every explicit level is made from level 0's full-precision values, kept as they are
+            next_values = self._temporary(0, shapes[0]) if has_next else None
+        else:
+            next_values = self._temporary(number + 1, shapes[number + 1]) if has_next else None
         this_values = None if number == 0 else self._temporary(number, shape)
         done = self._done_pieces()
         stop = threading.Event()
@@ -1032,14 +1226,18 @@ class _LayerBuilder:
             written = [self._shard_file(level_paths[number], rows, cols)]
             if precise is not None:
                 written.append(self._shard_file(f"{self.key}/precise", rows, cols))
-            if next_values is not None:
+            if next_values is not None and self.explicit_levels:
+                next_values[rows, cols] = block
+                chunk = self._temporary_chunk()
+                written.append(self.build_folder / "level0" / "c" / str(rows.start // chunk) / str(cols.start // chunk))
+            elif next_values is not None:
                 coarser = coarsen(block, self.method)
                 row_start = rows.start // 2
                 col_start = cols.start // 2
                 next_values[row_start : row_start + coarser.shape[0], col_start : col_start + coarser.shape[1]] = (
                     coarser
                 )
-                chunk = self.piece_size // 2
+                chunk = self._temporary_chunk()
                 written.append(
                     self.build_folder / f"level{number + 1}" / "c" / str(row_start // chunk) / str(col_start // chunk)
                 )
@@ -1052,7 +1250,8 @@ class _LayerBuilder:
                 if stop.is_set():
                     return
                 piece_name = f"{number} {rows.start} {cols.start}"
-                if piece_name in done:
+                if piece_name in done or not self._piece_has_data(number, rows, cols):
+                    # an empty piece writes nothing: its tiles stay "no data" (and it is quick to check again)
                     continue
                 write_piece(rows, cols)
                 self._mark_done(piece_name)
@@ -1061,6 +1260,62 @@ class _LayerBuilder:
         if this_values is not None:
             # this level's full-precision values were only needed to build it and the next one
             shutil.rmtree(self.build_folder / f"level{number}", ignore_errors=True)
+
+    def _write_explicit_level(self, root: zarr.Group, number: int, path: str, scale: float, offset: float) -> None:
+        """Write one level of an explicit list: each cell the ``coarsen`` of its whole group of level-0 cells.
+
+        Each piece reads level 0's full-precision values in strips, so memory stays bounded for any factor.
+        """
+        display = _get_array(root, path)
+        full = self._temporary(0, self.shapes[0])
+        factor = self.factors[number]
+        done = self._done_pieces()
+        stop = threading.Event()
+
+        def write_shard(shard: tuple[slice, slice]) -> None:
+            for rows, cols in _pieces(shard, self.piece_size):
+                if stop.is_set():
+                    return
+                piece_name = f"{number} {rows.start} {cols.start}"
+                if piece_name in done or not self._piece_has_data(number, rows, cols):
+                    continue
+                block = np.full((rows.stop - rows.start, cols.stop - cols.start), np.nan)
+                strip = max(1, STRIP_SOURCE_CELLS // (factor * factor * (cols.stop - cols.start)))
+                for start in range(rows.start, rows.stop, strip):
+                    end = min(start + strip, rows.stop)
+                    source = full[start * factor : end * factor, cols.start * factor : cols.stop * factor]
+                    block[start - rows.start : end - rows.start] = coarsen(source, self.method, factor)
+                display[rows, cols] = pack(block, scale, offset)
+                _sync(self._shard_file(path, rows, cols))
+                self._mark_done(piece_name)
+
+        _in_parallel(self.workers, write_shard, list(_blocks(self.shapes[number], self.shard_size)), stop)
+
+    def _piece_has_data(self, level: int, rows: slice, cols: slice) -> bool:
+        """Whether a piece of a level can hold any data (pieces outside a source's area are skipped).
+
+        Level 0 asks the source (a mapped raster knows its area); a coarser level checks whether the level below
+        wrote any of the temporary chunks under the piece (Zarr writes no chunk that is all no data).
+        """
+        if level == 0:
+            check = getattr(self.values, "may_have_data", None)
+            return True if check is None else bool(check(rows, cols))
+        chunk = self._temporary_chunk()
+        if self.explicit_levels:
+            # the level-0 cells this piece is made from
+            factor = self.factors[level]
+            chunks = self.build_folder / "level0" / "c"
+            first_row, last_row = rows.start * factor, rows.stop * factor - 1
+            first_col, last_col = cols.start * factor, cols.stop * factor - 1
+        else:
+            chunks = self.build_folder / f"level{level}" / "c"
+            first_row, last_row = rows.start, rows.stop - 1
+            first_col, last_col = cols.start, cols.stop - 1
+        return any(
+            (chunks / str(chunk_row) / str(chunk_col)).is_file()
+            for chunk_row in range(first_row // chunk, last_row // chunk + 1)
+            for chunk_col in range(first_col // chunk, last_col // chunk + 1)
+        )
 
     def _shard_file(self, array_path: str, rows: slice, cols: slice) -> Path:
         """Find the file of the shard that cell (rows.start, cols.start) of an array lies in."""
@@ -1100,39 +1355,85 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def _array_and_grid(source: Source, base_grid: Grid | None) -> tuple[Values, Grid]:
-    """Split a source into its values and grid (values alone are on the base grid).
+def _expected_levels(layer_grid: Grid, levels: Any) -> list[tuple[float, list[int]]]:
+    """List the (cell, shape) every level of a layer should have: the auto pyramid's, or the explicit list's."""
+    rows, cols = layer_grid.shape
+    cell = layer_grid.cell[0]
+    if levels == "auto":
+        factors = [2**number for number in range(len(level_shapes(layer_grid.shape)))]
+    else:
+        factors = [round(level_cell / levels[0]) for level_cell in levels]
+    return [(cell * factor, [math.ceil(rows / factor), math.ceil(cols / factor)]) for factor in factors]
 
-    Arrays that slice (NumPy, ``zarr.Array``, zarrscape readers) are kept as they are, so they are read block by
-    block; anything else (e.g. nested lists) becomes a NumPy array.
+
+def _level_cells(levels: Any, layer_cell: float) -> list[float] | None:
+    """Check an explicit list of level cell sizes (None for "auto").
+
+    Raises
+    ------
+    ValueError
+        Unless the list starts with the layer's own cell and each next cell is a bigger whole multiple of it.
+    """
+    if isinstance(levels, str):
+        if levels != "auto":
+            raise ValueError(f"levels must be 'auto' or a list of cell sizes in metres; got {levels!r}")
+        return None
+    cells = [float(_plain(cell)) for cell in levels]
+    if not cells or not math.isclose(cells[0], layer_cell, rel_tol=1e-9):
+        raise ValueError(f"levels start with the layer's own cell size, {layer_cell:g} m; got {cells}")
+    previous = 1
+    for cell in cells[1:]:
+        factor = cell / cells[0]
+        if not math.isclose(factor, round(factor), rel_tol=1e-9) or round(factor) <= previous:
+            raise ValueError(
+                f"each level's cell must be a bigger whole multiple of {cells[0]:g} m than the one before; got {cells}"
+            )
+        previous = round(factor)
+    return [layer_cell * round(cell / cells[0]) for cell in cells]
+
+
+def _plain_array(source: Any, base_grid: Grid) -> Values:
+    """Check an array without a CRS: it must be 2D numbers with the base's shape (it is on the base grid).
+
+    Arrays that slice (NumPy, ``zarr.Array``) are kept as they are, so they are read block by block; anything else
+    (e.g. nested lists) becomes a NumPy array.
     """
     if isinstance(source, tuple):
-        if len(source) != 2 or not isinstance(source[1], Grid):
-            raise ValueError("a source is an array, or (array, Grid)")
-        values = _as_values(source[0])
-        grid = source[1]
+        raise ValueError("a source is a file or URL, an array, a Zarr array, an xarray DataArray, or (array, Grid)")
+    if hasattr(source, "shape") and hasattr(source, "dtype") and hasattr(source, "__getitem__"):
+        values: Values = source
     else:
-        if base_grid is None:
-            raise ValueError("the base needs its grid: base=(array, Grid)")
-        values = _as_values(source)
-        grid = base_grid
+        values = np.asarray(source)
     if len(values.shape) != 2:
         raise ValueError(f"a layer is a 2D array, got {len(values.shape)} dimensions")
-    if tuple(values.shape) != grid.shape:
-        raise ValueError(f"the array's shape {tuple(values.shape)} doesn't match its grid's {grid.shape}")
+    if tuple(values.shape) != base_grid.shape:
+        raise ValueError(
+            f"an array without a CRS is on the base grid, so it needs the base's shape {base_grid.shape}; got "
+            f"{tuple(values.shape)} (pass (array, Grid) to place it anywhere)"
+        )
     dtype = np.dtype(values.dtype)
     if not (np.issubdtype(dtype, np.floating) or np.issubdtype(dtype, np.integer)):
         raise ValueError(f"layer values must be numbers, got {dtype}")
-    return values, grid
+    return values
 
 
-def _as_values(candidate: Any) -> Values:
-    """Keep anything that slices like an array as it is; make anything else a NumPy array."""
-    if hasattr(candidate, "shape") and hasattr(candidate, "dtype") and hasattr(candidate, "__getitem__"):
-        values: Values = candidate
-        return values
-    array: NDArray[Any] = np.asarray(candidate)
-    return array
+def _set_nodata(raster: Raster, nodata: Any) -> None:
+    """Apply the user's nodata choice to a raster: "file" keeps its own, None means none, a number replaces it."""
+    if isinstance(nodata, str):
+        if nodata != "file":
+            raise ValueError(f"nodata must be 'file', a number or None; got {nodata!r}")
+    else:
+        raster.nodata = None if nodata is None else float(_plain(nodata))
+    if not (np.issubdtype(raster.dtype, np.floating) or np.issubdtype(raster.dtype, np.integer)):
+        raise ValueError(f"layer values must be numbers, got {raster.dtype}")
+    _check_nodata(raster.nodata, raster.dtype)
+
+
+def _rebuildable(source: Any) -> str | None:
+    """Keep the source for the recipe if it is a path or URL (anything else can't be saved; it is given again)."""
+    if isinstance(source, str | Path):
+        return str(source)
+    return None
 
 
 def _check_nodata(nodata: float | None, dtype: np.dtype[Any]) -> None:
@@ -1142,7 +1443,7 @@ def _check_nodata(nodata: float | None, dtype: np.dtype[Any]) -> None:
     limits = np.iinfo(dtype)
     if not (math.isfinite(nodata) and nodata == math.floor(nodata) and limits.min <= nodata <= limits.max):
         raise ValueError(
-            f"nodata {nodata} can't occur in {dtype} values (they are whole numbers {limits.min} to {limits.max})"
+            f"nodata {nodata:g} can't occur in {dtype} values (they are whole numbers {limits.min} to {limits.max})"
         )
 
 
@@ -1286,14 +1587,29 @@ def _precise_fill(dtype: np.dtype[Any], nodata: float | None) -> Any:
     return int(nodata) if nodata is not None else 0
 
 
-def _class_list(classes: dict[float, tuple[str, str]] | None, found: list[float]) -> list[dict[str, Any]]:
-    """List the classes of a categorical layer: the user's, or the values found in a 20-colour palette."""
+def _class_list(
+    classes: dict[float, tuple[str, str]] | None,
+    found: list[float],
+    file_classes: dict[float, tuple[str | None, str | None]] | None,
+) -> list[dict[str, Any]]:
+    """List the classes of a categorical layer.
+
+    The user's classes are listed as given. Otherwise every value found is listed, with its name and colour from the
+    file when it has them (a colour table, category names), else its number and a colour from a 20-colour palette.
+    """
     if classes is not None:
         return [{"value": value, "name": name, "color": colour} for value, (name, colour) in sorted(classes.items())]
-    return [
-        {"value": value, "name": str(int(value)), "color": CLASS_COLOURS[number % len(CLASS_COLOURS)]}
-        for number, value in enumerate(found)
-    ]
+    listed = []
+    for number, value in enumerate(found):
+        file_name, file_colour = (file_classes or {}).get(value, (None, None))
+        listed.append(
+            {
+                "value": value,
+                "name": file_name or str(int(value)),
+                "color": file_colour or CLASS_COLOURS[number % len(CLASS_COLOURS)],
+            }
+        )
+    return listed
 
 
 def _default_range(info: KindInfo, summary: dict[str, float | None]) -> list[float] | None:

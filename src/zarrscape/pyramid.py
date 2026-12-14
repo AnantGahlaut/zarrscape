@@ -27,11 +27,11 @@ TILE_SIZE = 256  # cells per tile side: the unit the viewer fetches
 STRIP_ROWS = 256
 
 
-def coarsen(block: ArrayLike, how: str) -> NDArray[np.float64]:
-    """Make one coarser block: every 2 x 2 group of cells becomes one cell.
+def coarsen(block: ArrayLike, how: str, factor: int = 2) -> NDArray[np.float64]:
+    """Make one coarser block: every ``factor`` x ``factor`` group of cells becomes one cell.
 
-    No-data cells (NaN) are ignored; a group with no data at all stays no data. A block with an odd number of rows or
-    columns gets a half group at its edge, made from the cells that exist.
+    No-data cells (NaN) are ignored; a group with no data at all stays no data. A block whose rows or columns aren't
+    a multiple of ``factor`` gets part groups at its edge, made from the cells that exist.
 
     Parameters
     ----------
@@ -42,20 +42,22 @@ def coarsen(block: ArrayLike, how: str) -> NDArray[np.float64]:
 
         - ``"mean"``, ``"median"``, ``"min"``, ``"max"``: of the cells with data;
         - ``"mode"``: the most common value (for categories); a tie goes to the smaller value;
-        - ``"nearest"``: the first cell with data, in the order top-left, top-right, bottom-left, bottom-right;
+        - ``"nearest"``: the first cell with data, row by row from the top-left;
         - ``"phase-mean"``: the circular mean of angles in radians, the angle of the mean of exp(i * phase), so
           values either side of the +-pi jump average correctly.
+    factor : int, default 2
+        Cells per group side: 2 for the usual pyramid, any whole number for an explicit list of levels.
 
     Returns
     -------
     numpy.ndarray
-        float64 block of shape ``(ceil(rows / 2), ceil(cols / 2))``.
+        float64 block of shape ``(ceil(rows / factor), ceil(cols / factor))``.
 
     Raises
     ------
     ValueError
-        If ``how`` is not one of ``COARSEN_METHODS``, ``block`` is not 2D, or it contains infinity (use NaN for no
-        data).
+        If ``how`` is not one of ``COARSEN_METHODS``, ``factor`` isn't a whole number of 2 or more, ``block`` is not
+        2D, or it contains infinity (use NaN for no data).
 
     Examples
     --------
@@ -63,21 +65,102 @@ def coarsen(block: ArrayLike, how: str) -> NDArray[np.float64]:
     [[2.0]]
     >>> coarsen([[41, 41], [11, 52]], "mode").tolist()
     [[41.0]]
+    >>> coarsen([[1, 2, 3], [4, 5, 6], [7, 8, 9]], "median", factor=3).tolist()
+    [[5.0]]
     """
     if how not in COARSEN_METHODS:
         raise ValueError(f"unknown coarsen method {how!r}; choose one of: {', '.join(COARSEN_METHODS)}")
+    if isinstance(factor, bool) or not isinstance(factor, int) or factor < 2:
+        raise ValueError(f"factor must be a whole number of 2 or more, got {factor!r}")
     values = np.asarray(block)
     if values.ndim != 2:
         raise ValueError(f"coarsen needs a 2D block, got {values.ndim} dimensions")
-    result = np.empty(coarser_shape((values.shape[0], values.shape[1])), dtype=np.float64)
-    # groups are independent, so working in strips of rows gives exactly the same answer with small temporaries
-    for out_start in range(0, result.shape[0], STRIP_ROWS):
-        out_stop = min(out_start + STRIP_ROWS, result.shape[0])
-        strip = np.asarray(values[2 * out_start : 2 * out_stop], dtype=np.float64)
+    result = np.empty((math.ceil(values.shape[0] / factor), math.ceil(values.shape[1] / factor)), dtype=np.float64)
+    # groups are independent, so working in strips of rows gives exactly the same answer with small temporaries;
+    # bigger groups get fewer rows per strip, so a strip holds about as many cells whatever the factor
+    strip_rows = max(1, STRIP_ROWS * 4 // (factor * factor))
+    for out_start in range(0, result.shape[0], strip_rows):
+        out_stop = min(out_start + strip_rows, result.shape[0])
+        strip = np.asarray(values[factor * out_start : factor * out_stop], dtype=np.float64)
         if np.isinf(strip).any():
             raise ValueError("the block contains infinity; use NaN for no data")
-        result[out_start:out_stop] = _coarsen_strip(strip, how)
+        if factor == 2:
+            result[out_start:out_stop] = _coarsen_strip(strip, how)
+        else:
+            result[out_start:out_stop] = _coarsen_strip_by(strip, how, factor)
     return result
+
+
+def _coarsen_strip_by(values: NDArray[np.float64], how: str, factor: int) -> NDArray[np.float64]:
+    """Coarsen one strip of rows by any factor (see :func:`coarsen`); sorts each group, so it suits big groups."""
+    groups = _groups(values, factor)
+    has_data = np.isfinite(groups)
+    cells_with_data = has_data.sum(axis=-1)
+    empty = cells_with_data == 0
+    if how == "mean":
+        result = np.where(has_data, groups, 0.0).sum(axis=-1) / np.maximum(cells_with_data, 1)
+    elif how in ("median", "mode"):
+        ordered = np.sort(groups, axis=-1)  # no data (NaN) sorts last
+        result = _median_of_sorted(ordered, cells_with_data) if how == "median" else _mode_of_sorted(ordered)
+    elif how == "min":
+        result = np.where(has_data, groups, np.inf).min(axis=-1)
+    elif how == "max":
+        result = np.where(has_data, groups, -np.inf).max(axis=-1)
+    elif how == "nearest":
+        first_with_data = np.argmax(has_data, axis=-1)
+        result = np.take_along_axis(groups, first_with_data[..., np.newaxis], axis=-1)[..., 0]
+    else:
+        sine_total = np.where(has_data, np.sin(np.where(has_data, groups, 0.0)), 0.0).sum(axis=-1)
+        cosine_total = np.where(has_data, np.cos(np.where(has_data, groups, 0.0)), 0.0).sum(axis=-1)
+        result = np.arctan2(sine_total, cosine_total)
+    result = np.asarray(result, dtype=np.float64)
+    result[empty] = np.nan
+    return result
+
+
+def _groups(values: NDArray[np.float64], factor: int) -> NDArray[np.float64]:
+    """Split a 2D block into its ``factor`` x ``factor`` groups: shape (rows / factor, cols / factor, factor ** 2).
+
+    Edges are padded with NaN; each group's cells are in row order from its top-left.
+    """
+    rows, cols = values.shape
+    padded_rows = math.ceil(rows / factor) * factor
+    padded_cols = math.ceil(cols / factor) * factor
+    padded = np.full((padded_rows, padded_cols), np.nan, dtype=np.float64)
+    padded[:rows, :cols] = values
+    grouped = padded.reshape(padded_rows // factor, factor, padded_cols // factor, factor)
+    return grouped.transpose(0, 2, 1, 3).reshape(padded_rows // factor, padded_cols // factor, factor * factor)
+
+
+def _median_of_sorted(ordered: NDArray[np.float64], cells_with_data: NDArray[np.int64]) -> NDArray[np.float64]:
+    """Find the median of each sorted group's cells with data (they come first)."""
+    last = ordered.shape[-1] - 1
+    lower_middle = np.maximum((cells_with_data - 1) // 2, 0)
+    upper_middle = np.minimum(cells_with_data // 2, last)
+    lower = np.take_along_axis(ordered, lower_middle[..., np.newaxis], axis=-1)[..., 0]
+    upper = np.take_along_axis(ordered, upper_middle[..., np.newaxis], axis=-1)[..., 0]
+    median: NDArray[np.float64] = (lower + upper) / 2
+    return median
+
+
+def _mode_of_sorted(ordered: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Find the most common value of each sorted group (ties: the smaller value), ignoring no data (sorted last).
+
+    In a sorted group equal values sit together, so each value's count is the length of its run.
+    """
+    size = ordered.shape[-1]
+    positions = np.arange(size)
+    starts_run = np.ones(ordered.shape, dtype=bool)
+    starts_run[..., 1:] = ordered[..., 1:] != ordered[..., :-1]
+    ends_run = np.ones(ordered.shape, dtype=bool)
+    ends_run[..., :-1] = starts_run[..., 1:]
+    run_start = np.maximum.accumulate(np.where(starts_run, positions, 0), axis=-1)
+    run_end = np.flip(np.minimum.accumulate(np.flip(np.where(ends_run, positions, size), axis=-1), axis=-1), axis=-1)
+    run_length = np.where(np.isfinite(ordered), run_end - run_start + 1, 0)
+    # argmax picks the first of the longest runs: the smallest of the most common values
+    most_common = np.argmax(run_length, axis=-1)
+    mode: NDArray[np.float64] = np.take_along_axis(ordered, most_common[..., np.newaxis], axis=-1)[..., 0]
+    return mode
 
 
 def _coarsen_strip(values: NDArray[np.float64], how: str) -> NDArray[np.float64]:

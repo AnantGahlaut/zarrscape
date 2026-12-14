@@ -9,6 +9,7 @@ from zarrscape.pyramid import (
     MIN_STORED,
     NO_DATA,
     RESERVED,
+    _coarsen_strip_by,
     blocks,
     coarsen,
     coarser_shape,
@@ -235,3 +236,49 @@ def test_stats_gives_the_colour_range_and_coverage():
 def test_stats_of_no_data_has_no_numbers():
     assert stats([NAN, NAN]) == {"p2": None, "p98": None, "min": None, "max": None, "valid_fraction": 0.0}
     assert stats([])["valid_fraction"] == 0.0
+
+
+@pytest.mark.parametrize("how", COARSEN_METHODS)
+def test_any_factor_matches_the_two_by_two_rules_at_factor_two(how):
+    random = np.random.default_rng(7)
+    for _ in range(25):
+        block = random.integers(0, 4, (9, 11)).astype(float)
+        block[random.random((9, 11)) < 0.3] = np.nan
+        assert np.allclose(_coarsen_strip_by(block, how, 2), coarsen(block, how), equal_nan=True, atol=1e-12)
+
+
+def test_a_factor_of_three_and_its_part_groups_at_the_edges():
+    block = np.arange(1, 26, dtype=float).reshape(5, 5)
+    block[0, 0] = np.nan
+    means = coarsen(block, "mean", factor=3)
+    assert means.shape == (2, 2)
+    assert means[0, 0] == pytest.approx(np.nanmean(block[:3, :3]))
+    assert means[1, 1] == pytest.approx(block[3:, 3:].mean())  # a 2 x 2 part group
+    assert coarsen(block, "median", factor=3)[0, 0] == pytest.approx(np.nanmedian(block[:3, :3]))
+    assert coarsen(block, "min", factor=3)[0, 0] == 2.0
+    assert coarsen(block, "max", factor=3)[1, 0] == 23.0
+    assert coarsen(block, "nearest", factor=3)[0, 0] == 2.0  # the first cell with data, row by row
+    angles = np.array([[3.1, -3.1, 3.1], [-3.1, 3.1, -3.1], [3.1, -3.1, 3.1]])
+    assert abs(coarsen(angles, "phase-mean", factor=3)[0, 0]) == pytest.approx(math.pi, abs=0.05)
+
+
+def test_mode_of_big_groups_ties_to_the_smaller_value_and_ignores_no_data():
+    classes = np.array([[5, 5, 2, 2], [7, np.nan, np.nan, np.nan], [9, 9, 9, np.nan], [np.nan] * 4])
+    # within the 4 x 4 group: 9 three times beats 5 and 2 twice; no data (seven cells) never counts
+    assert coarsen(classes, "mode", factor=4)[0, 0] == 9.0
+    tie = np.array([[4.0, 4.0, 1.0], [1.0, np.nan, 8.0], [np.nan, np.nan, np.nan]])
+    assert coarsen(tie, "mode", factor=3)[0, 0] == 1.0
+    assert np.isnan(coarsen(np.full((6, 6), np.nan), "mode", factor=6)[0, 0])
+
+
+def test_big_factors_work_in_strips_with_the_same_answer():
+    random = np.random.default_rng(3)
+    block = random.normal(size=(330, 99))
+    whole = block.reshape(10, 33, 3, 33).mean(axis=(1, 3))
+    assert np.allclose(coarsen(block, "mean", factor=33), whole)
+
+
+def test_a_factor_must_be_a_whole_number_of_two_or_more():
+    for bad in (1, 0, 2.5, True):
+        with pytest.raises(ValueError, match="factor must be a whole number of 2 or more"):
+            coarsen(np.ones((4, 4)), "mean", factor=bad)

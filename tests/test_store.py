@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import tracemalloc
+import warnings
 from fractions import Fraction
 
 import numpy as np
@@ -188,10 +189,12 @@ def test_layers_with_dates_on_finer_and_coarser_grids(store):
     snow = np.where(terrain() > 2100, 1.5, np.nan)
     store.add_layer("snow", snow, kind="continuous", date="2021-03-15")
     store.add_layer("snow", snow * 2, kind="continuous", date="2020-02-18")
+    # resolution="native": a grid that already lines up with the base keeps its own cells (copied exactly)
     finer = store.grid.scaled(Fraction(1, 2))
-    store.add_layer("fine", (np.ones((100, 90)), Grid(32611, finer.transform, (100, 90))), kind="fraction")
+    fine_grid = Grid(32611, finer.transform, (100, 90))
+    store.add_layer("fine", (np.ones((100, 90)), fine_grid), kind="fraction", resolution="native")
     coarser = store.grid.scaled(3)
-    store.add_layer("coarse", (np.full(coarser.shape, 7.0), coarser), units="mm")
+    store.add_layer("coarse", (np.full(coarser.shape, 7.0), coarser), units="mm", resolution="native")
     keys = [layer["key"] for layer in store.layers]
     assert keys == ["base", "snow@2021-03-15", "snow@2020-02-18", "fine", "coarse"]
     fine = next(layer for layer in store.layers if layer["key"] == "fine")
@@ -381,19 +384,16 @@ def test_layer_names_dates_and_duplicates_are_checked(store):
 
 
 def test_sources_that_do_not_fit_the_base_are_refused(store):
-    with pytest.raises(ValueError, match="doesn't match its grid"):
+    with pytest.raises(ValueError, match="needs the base's shape"):
         store.add_layer("wrong_shape", np.ones((10, 10)))
-    shifted = Grid(32611, (10.0, 0.0, 600005.0, 0.0, -10.0, 5000000.0), (600, 520))
-    with pytest.raises(ValueError, match="different top-left corners"):
-        store.add_layer("shifted", (np.ones((600, 520)), shifted))
-    too_big = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (700, 520))
-    with pytest.raises(ValueError, match="reaches outside the base"):
-        store.add_layer("too_big", (np.ones((700, 520)), too_big))
+    far_away = Grid(32611, (10.0, 0.0, 900000.0, 0.0, -10.0, 5000000.0), (10, 10))
+    with pytest.raises(ValueError, match="doesn't overlap the base"):
+        store.add_layer("far_away", (np.ones((10, 10)), far_away))
     with pytest.raises(ValueError, match="2D array"):
         store.add_layer("flat", np.ones(10))
     with pytest.raises(ValueError, match="must be numbers"):
         store.add_layer("words", np.full((600, 520), "a"))
-    with pytest.raises(ValueError, match="array, or \\(array, Grid\\)"):
+    with pytest.raises(ValueError, match="or \\(array, Grid\\)"):
         store.add_layer("bad", (np.ones((600, 520)), "grid"))
     with pytest.raises(ValueError, match="infinity"):
         store.add_layer("infinite", np.full((600, 520), np.inf))
@@ -401,18 +401,44 @@ def test_sources_that_do_not_fit_the_base_are_refused(store):
         store.add_layer("shrunk", np.ones((600, 520)), transform=lambda values: values[:1])
     with pytest.raises(ValueError, match="must be finite"):
         store.add_layer("odd", np.ones((600, 520)), scale=float("nan"))
+    with pytest.raises(ValueError, match="nodata must be 'file'"):
+        store.add_layer("odd", np.ones((600, 520)), nodata="none")
 
 
-def test_the_base_must_be_projected_metres_with_square_cells(tmp_path):
-    with pytest.raises(ValueError, match="in degrees"):
-        Store.create(tmp_path / "a.zarr", base=(np.ones((5, 5)), Grid(4326, (0.1, 0, -116, 0, -0.1, 45), (5, 5))))
-    with pytest.raises(ValueError, match="must be in metres"):
-        Store.create(tmp_path / "b.zarr", base=(np.ones((5, 5)), make_grid(5, 5, crs=2241)))
-    non_square = Grid(32611, (10.0, 0, 600000.0, 0, -20.0, 5000000.0), (5, 5))
-    with pytest.raises(ValueError, match="square cells"):
-        Store.create(tmp_path / "c.zarr", base=(np.ones((5, 5)), non_square))
-    with pytest.raises(ValueError, match="needs its grid"):
-        Store.create(tmp_path / "d.zarr", base=np.ones((5, 5)))
+def test_a_grid_that_does_not_line_up_is_resampled_and_one_too_big_is_cropped(store):
+    # 5 m to the east of the base's cells: bilinear onto the base grid
+    shifted = Grid(32611, (10.0, 0.0, 600005.0, 0.0, -10.0, 5000000.0), (600, 520))
+    ramp = np.tile(np.arange(520, dtype=float), (600, 1))
+    store.add_layer("shifted", (ramp, shifted))
+    resampled = store.read("shifted", precise=True)
+    # the base's cell centres sit half a cell west of the ramp's: values half way between neighbours
+    assert np.allclose(resampled[:, 1:519], ramp[:, 1:519] - 0.5)
+    layer = next(layer for layer in store.layers if layer["key"] == "shifted")
+    assert layer["recipe"]["resampling"].startswith("auto -> bilinear")
+    # taller than the base: cropped to it
+    too_big = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (700, 520))
+    store.add_layer("too_big", (np.ones((700, 520)), too_big))
+    assert store.read("too_big").shape == (600, 520)
+    assert store.validate() == []
+
+
+def test_the_base_is_always_projected_metres_with_square_cells(tmp_path):
+    degrees = Grid(4326, (0.001, 0, -116, 0, -0.001, 45), (50, 50))
+    store = Store.create(tmp_path / "a.zarr", base=(np.ones((50, 50)), degrees))
+    assert store.grid.crs.to_epsg() == 32611  # degrees become the local UTM zone
+    with pytest.raises(ValueError, match="must be projected in metres"):
+        Store.create(tmp_path / "b.zarr", base=(np.ones((50, 50)), degrees), crs=4326)
+    feet = make_grid(50, 50, crs=2241)  # Idaho East, US survey feet
+    with pytest.raises(ValueError, match="doesn't say its height unit and its map coordinates are in feet"):
+        Store.create(tmp_path / "c.zarr", base=(np.ones((50, 50)), feet))
+    in_feet = Store.create(tmp_path / "c.zarr", base=(np.full((50, 50), 1000.0), feet), vertical_units="us-ft")
+    assert in_feet.grid.metres_per_unit == 1.0
+    assert np.nanmax(in_feet.read("base", precise=True)) == pytest.approx(304.8006, abs=1e-4)
+    non_square = Grid(32611, (10.0, 0, 600000.0, 0, -20.0, 5000000.0), (50, 50))
+    squared = Store.create(tmp_path / "d.zarr", base=(np.ones((50, 50)), non_square))
+    assert squared.grid.cell[0] == squared.grid.cell[1]
+    with pytest.raises(ValueError, match="needs its place on Earth"):
+        Store.create(tmp_path / "e.zarr", base=np.ones((5, 5)))
 
 
 def test_create_and_open_check_their_arguments(tmp_path, store):
@@ -675,7 +701,7 @@ def test_validate_reports_a_missing_precise_copy_and_levels_that_do_not_match_th
     store._description["layers"][0]["levels"].pop()
     problems = "\n".join(store.validate())
     assert "layer 'base' precise copy: can't be opened" in problems
-    assert "layer 'base': levels listed as [[600, 520], [300, 260]], but its grid gives" in problems
+    assert "layer 'base': levels (cell, shape) listed as [(10.0, [600, 520]), (20.0, [300, 260])]" in problems
 
 
 def test_overwrite_only_deletes_a_store_or_an_empty_folder(tmp_path):
@@ -763,4 +789,61 @@ def test_nested_lists_are_values_too(store):
 def test_validate_ignores_stray_files_in_the_build_folder(store):
     (store.path / "_build").mkdir()
     (store.path / "_build" / "notes.txt").write_text("not a build")
+    assert store.validate() == []
+
+
+def test_explicit_levels_are_made_from_level_0_by_any_factor(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    monkeypatch.setattr(store_module, "STRIP_SOURCE_CELLS", 256 * 25 * 3)  # a few strips per piece
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=2)
+    snow = terrain() / 1000
+    snow[:40, :40] = np.nan
+    store.add_layer("snow", snow, levels=[10, 20, 50, 100])
+    layer = next(layer for layer in store.layers if layer["key"] == "snow")
+    assert [(level["cell"], level["shape"]) for level in layer["levels"]] == [
+        (10.0, [600, 520]),
+        (20.0, [300, 260]),
+        (50.0, [120, 104]),
+        (100.0, [60, 52]),
+    ]
+    step = layer["scale_factor"]
+    for number, factor in ((1, 2), (2, 5), (3, 10)):
+        groups = snow.reshape(600 // factor, factor, 520 // factor, factor)
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-no-data groups
+            expected = np.nanmean(groups, axis=(1, 3))
+        assert np.allclose(store.read("snow", number), expected, atol=step / 2 + 1e-9, equal_nan=True)
+    assert store.validate() == []
+    store.add_layer("landcover", (np.round(terrain() / 100) % 3).astype("uint8"), kind="categorical", levels=[10, 30])
+    landcover = next(layer for layer in store.layers if layer["key"] == "landcover")
+    assert [level["cell"] for level in landcover["levels"]] == [10.0, 30.0]
+    assert set(np.unique(store.read("landcover", 1)[~np.isnan(store.read("landcover", 1))])) <= {0.0, 1.0, 2.0}
+    assert store.validate() == []
+
+
+def test_explicit_levels_skip_the_empty_parts_of_a_small_layer(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    grid = make_grid(1024, 1024)
+    store = Store.create(tmp_path / "s.zarr", base=(np.zeros((1024, 1024)), grid), tiles_per_shard=1)
+    small = Grid(32611, (10.0, 0, 607000.0, 0, -10.0, 4993000.0), (10, 10))
+    store.add_layer("small", (np.full((10, 10), 2.0), small), levels=[10, 40])
+    coarse = store.read("small", 1)
+    assert np.nansum(~np.isnan(coarse)) == 9  # 10 cells across, 4 per coarse cell, starting 2 cells in: 3 x 3
+    assert np.nanmax(coarse) == 2.0
+    assert store.validate() == []
+
+
+def test_explicit_levels_must_start_at_the_layer_and_grow_by_whole_multiples(store):
+    values = np.ones((600, 520))
+    for levels, message in (
+        ([20, 40], "start with the layer's own cell size, 10 m"),
+        ([10, 25], "bigger whole multiple of 10 m"),
+        ([10, 30, 20], "bigger whole multiple"),
+        ([10, 10], "bigger whole multiple"),
+        ([], "start with the layer's own cell size"),
+        ("fine", "levels must be 'auto' or a list"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.add_layer("snow", values, levels=levels)
+    store.add_layer("snow", values, levels=[np.float32(10), 20])
     assert store.validate() == []
