@@ -9,7 +9,6 @@ memory: a block at even row and column offsets coarsens to exactly its part of t
 """
 
 import math
-import warnings
 from collections.abc import Iterator
 
 import numpy as np
@@ -24,6 +23,8 @@ MAX_STORED = 32767  # the largest code a value can have
 COARSEN_METHODS = ("mean", "median", "min", "max", "mode", "nearest", "phase-mean")
 
 TILE_SIZE = 256  # cells per tile side: the unit the viewer fetches
+# coarsen this many output rows at a time, so the temporary arrays for a 16,384-cell block stay small
+STRIP_ROWS = 256
 
 
 def coarsen(block: ArrayLike, how: str) -> NDArray[np.float64]:
@@ -53,7 +54,8 @@ def coarsen(block: ArrayLike, how: str) -> NDArray[np.float64]:
     Raises
     ------
     ValueError
-        If ``how`` is not one of ``COARSEN_METHODS`` or ``block`` is not 2D.
+        If ``how`` is not one of ``COARSEN_METHODS``, ``block`` is not 2D, or it contains infinity (use NaN for no
+        data).
 
     Examples
     --------
@@ -64,23 +66,32 @@ def coarsen(block: ArrayLike, how: str) -> NDArray[np.float64]:
     """
     if how not in COARSEN_METHODS:
         raise ValueError(f"unknown coarsen method {how!r}; choose one of: {', '.join(COARSEN_METHODS)}")
-    values = np.asarray(block, dtype=np.float64)
+    values = np.asarray(block)
     if values.ndim != 2:
         raise ValueError(f"coarsen needs a 2D block, got {values.ndim} dimensions")
+    result = np.empty(coarser_shape((values.shape[0], values.shape[1])), dtype=np.float64)
+    # groups are independent, so working in strips of rows gives exactly the same answer with small temporaries
+    for out_start in range(0, result.shape[0], STRIP_ROWS):
+        out_stop = min(out_start + STRIP_ROWS, result.shape[0])
+        strip = np.asarray(values[2 * out_start : 2 * out_stop], dtype=np.float64)
+        if np.isinf(strip).any():
+            raise ValueError("the block contains infinity; use NaN for no data")
+        result[out_start:out_stop] = _coarsen_strip(strip, how)
+    return result
 
+
+def _coarsen_strip(values: NDArray[np.float64], how: str) -> NDArray[np.float64]:
+    """Coarsen one strip of rows (see :func:`coarsen`)."""
     groups = _groups_of_four(values)
     has_data = np.isfinite(groups)
-    cells_with_data = has_data.sum(axis=-1)
+    cells_with_data = has_data.sum(axis=-1, dtype=np.uint8)
     empty = cells_with_data == 0
 
     if how == "mean":
         totals = np.where(has_data, groups, 0.0).sum(axis=-1)
         result = totals / np.maximum(cells_with_data, 1)
     elif how == "median":
-        with warnings.catch_warnings():
-            # an all-no-data group gives NaN, which is the right answer; numpy warns about it
-            warnings.simplefilter("ignore", RuntimeWarning)
-            result = np.nanmedian(groups, axis=-1)
+        result = _median_of_four(groups, cells_with_data)
     elif how == "min":
         result = np.where(has_data, groups, np.inf).min(axis=-1)
     elif how == "max":
@@ -91,8 +102,8 @@ def coarsen(block: ArrayLike, how: str) -> NDArray[np.float64]:
     elif how == "mode":
         result = _mode_of_four(groups, has_data)
     else:
-        sine_total = np.where(has_data, np.sin(groups), 0.0).sum(axis=-1)
-        cosine_total = np.where(has_data, np.cos(groups), 0.0).sum(axis=-1)
+        sine_total = np.where(has_data, np.sin(np.where(has_data, groups, 0.0)), 0.0).sum(axis=-1)
+        cosine_total = np.where(has_data, np.cos(np.where(has_data, groups, 0.0)), 0.0).sum(axis=-1)
         result = np.arctan2(sine_total, cosine_total)
 
     result = np.asarray(result, dtype=np.float64)
@@ -112,13 +123,26 @@ def _groups_of_four(values: NDArray[np.float64]) -> NDArray[np.float64]:
     return grouped.transpose(0, 2, 1, 3).reshape(padded.shape[0] // 2, padded.shape[1] // 2, 4)
 
 
+def _median_of_four(groups: NDArray[np.float64], cells_with_data: NDArray[np.uint8]) -> NDArray[np.float64]:
+    """Find the median of each group's cells with data: sort the 4 values (no data sorts last) and take the middle."""
+    ordered = np.sort(groups, axis=-1)
+    count = cells_with_data.astype(np.int64)
+    lower_middle = np.maximum((count - 1) // 2, 0)
+    upper_middle = np.minimum(count // 2, 3)
+    lower = np.take_along_axis(ordered, lower_middle[..., np.newaxis], axis=-1)[..., 0]
+    upper = np.take_along_axis(ordered, upper_middle[..., np.newaxis], axis=-1)[..., 0]
+    median: NDArray[np.float64] = (lower + upper) / 2
+    return median
+
+
 def _mode_of_four(groups: NDArray[np.float64], has_data: NDArray[np.bool_]) -> NDArray[np.float64]:
     """Find the most common value of each group of 4 (ties: the smaller value), ignoring no-data."""
     # how many cells of its group each cell's value appears in (NaN never equals anything, so it counts 0)
-    appearances = (groups[..., :, np.newaxis] == groups[..., np.newaxis, :]).sum(axis=-1)
+    appearances = (groups[..., :, np.newaxis] == groups[..., np.newaxis, :]).sum(axis=-1, dtype=np.uint8)
     most_appearances = appearances.max(axis=-1, keepdims=True)
     is_candidate = has_data & (appearances == most_appearances)
-    return np.where(is_candidate, groups, np.inf).min(axis=-1)
+    mode: NDArray[np.float64] = np.where(is_candidate, groups, np.inf).min(axis=-1)
+    return mode
 
 
 def coarser_shape(shape: tuple[int, int]) -> tuple[int, int]:
@@ -133,20 +157,18 @@ def coarser_shape(shape: tuple[int, int]) -> tuple[int, int]:
     return (math.ceil(rows / 2), math.ceil(cols / 2))
 
 
-def level_shapes(shape: tuple[int, int], tile_size: int = TILE_SIZE) -> list[tuple[int, int]]:
+def level_shapes(shape: tuple[int, int]) -> list[tuple[int, int]]:
     """List the shape of every pyramid level, from ``shape`` down to the first level that fits in one tile.
 
     Parameters
     ----------
     shape : tuple of int
         (rows, cols) of level 0.
-    tile_size : int, default 256
-        Cells per tile side.
 
     Returns
     -------
     list of tuple of int
-        One (rows, cols) per level; the last one fits in one tile.
+        One (rows, cols) per level; the last one fits in one 256 x 256 tile.
 
     Examples
     --------
@@ -154,7 +176,7 @@ def level_shapes(shape: tuple[int, int], tile_size: int = TILE_SIZE) -> list[tup
     [(1000, 600), (500, 300), (250, 150)]
     """
     shapes = [shape]
-    while max(shapes[-1]) > tile_size:
+    while max(shapes[-1]) > TILE_SIZE:
         shapes.append(coarser_shape(shapes[-1]))
     return shapes
 
@@ -186,30 +208,6 @@ def blocks(shape: tuple[int, int], block_size: int) -> Iterator[tuple[slice, sli
             )
 
 
-def coarsen_blockwise(values: ArrayLike, how: str, block_size: int) -> NDArray[np.float64]:
-    """Coarsen a whole level one block at a time (the way the store builds levels without holding them in memory).
-
-    The result is identical to ``coarsen(values, how)``.
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> level = np.arange(30.0).reshape(5, 6)
-    >>> bool(np.array_equal(coarsen_blockwise(level, "mean", 2), coarsen(level, "mean")))
-    True
-    """
-    finer = np.asarray(values, dtype=np.float64)
-    coarser = np.full(coarser_shape((finer.shape[0], finer.shape[1])), np.nan, dtype=np.float64)
-    for row_slice, col_slice in blocks((finer.shape[0], finer.shape[1]), block_size):
-        coarse_block = coarsen(finer[row_slice, col_slice], how)
-        row_start = row_slice.start // 2
-        col_start = col_slice.start // 2
-        coarser[row_start : row_start + coarse_block.shape[0], col_start : col_start + coarse_block.shape[1]] = (
-            coarse_block
-        )
-    return coarser
-
-
 def pack(values: ArrayLike, scale: float, offset: float) -> NDArray[np.int16]:
     """Turn values into int16 codes: ``code = round((value - offset) / scale)``, no data = -32768.
 
@@ -230,15 +228,15 @@ def pack(values: ArrayLike, scale: float, offset: float) -> NDArray[np.int16]:
     Raises
     ------
     ValueError
-        If ``scale`` is not positive, any value is infinite, or any value falls outside the int16 codes.
+        If ``scale`` isn't a positive finite number, ``offset`` isn't finite, any value is infinite, or any value
+        falls outside the int16 codes.
 
     Examples
     --------
     >>> pack([1.2345, float("nan")], scale=0.0001, offset=0.0).tolist()
     [12345, -32768]
     """
-    if not scale > 0:
-        raise ValueError(f"scale must be positive, got {scale}")
+    _check_scale_and_offset(scale, offset)
     numbers = np.asarray(values, dtype=np.float64)
     if np.isinf(numbers).any():
         raise ValueError("values contain infinity; use NaN for no data")
@@ -267,10 +265,19 @@ def unpack(codes: ArrayLike, scale: float, offset: float) -> NDArray[np.float64]
     >>> unpack([3, -32768], scale=0.5, offset=1.0).tolist()
     [2.5, nan]
     """
+    _check_scale_and_offset(scale, offset)
     stored = np.asarray(codes, dtype=np.int16)
     values = stored.astype(np.float64) * scale + offset
     values[(stored == NO_DATA) | (stored == RESERVED)] = np.nan
     return values
+
+
+def _check_scale_and_offset(scale: float, offset: float) -> None:
+    """Refuse a scale or offset that would turn every value into garbage (NaN, infinity, zero or a negative step)."""
+    if not (math.isfinite(scale) and scale > 0):
+        raise ValueError(f"scale must be a positive finite number, got {scale}")
+    if not math.isfinite(offset):
+        raise ValueError(f"offset must be a finite number, got {offset}")
 
 
 def stats(values: ArrayLike) -> dict[str, float | None]:

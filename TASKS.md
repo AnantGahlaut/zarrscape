@@ -18,11 +18,12 @@ If a WP finds one of these unworkable, write it in QUESTIONS.md. Don't change it
 @dataclass(frozen=True)
 class Grid:
     crs: pyproj.CRS                                   # constructor also accepts an EPSG int, "EPSG:32611" or WKT
-    transform: tuple[float, float, float, float, float, float]   # affine (a, b, c, d, e, f), rasterio order; no rotation
+    transform: tuple[float, float, float, float, float, float]   # affine (a, b, c, d, e, f), rasterio order; north-up only
+                                                      # (b = d = 0, a > 0, e < 0), else ValueError (PLAN D18)
     shape: tuple[int, int]                            # (rows, cols)
 
     @classmethod
-    def from_raster(cls, path: str | Path, band: int = 1) -> "Grid"
+    def from_raster(cls, path: str | Path) -> "Grid"     # any file or URL GDAL opens; pixels aren't read
     @classmethod
     def from_bounds(cls, crs, bounds: tuple[float, float, float, float], cell: float) -> "Grid"   # corners snapped to cell
     @staticmethod
@@ -33,7 +34,11 @@ class Grid:
     def level(self, n: int) -> "Grid"                 # scaled(2 ** n)
     def aligned(self, other: "Grid") -> bool          # same CRS + origin, and cell ratio an integer or 1/integer
     def to_xy(self, rows, cols) -> tuple[np.ndarray, np.ndarray]          # cell centres
-    def to_rowcol(self, x, y) -> tuple[np.ndarray, np.ndarray]
+    def to_rowcol(self, x, y) -> tuple[np.ndarray, np.ndarray]           # also for points outside (rows may be < 0)
+    def contains(self, x, y) -> np.ndarray                               # True where a point falls inside the grid
+    def factor_to(self, other: "Grid") -> Fraction                       # other == self.scaled(factor); ValueError if not aligned
+    metres_per_unit: float | None                     # property: 1.0 for metres, 0.3048... for feet, None for degrees
+    is_geographic: bool                               # property: True for latitude / longitude grids
     def to_json(self) -> dict                         # {"crs_wkt", "epsg" (or None), "transform", "shape"}
     @classmethod
     def from_json(cls, d: dict) -> "Grid"
@@ -68,6 +73,8 @@ class Store:
     def validate(self) -> list[str]                                   # problems found (empty list = valid)
     # properties: path, grid (the base grid), ground, layers (list of layer dicts as in A3), build
 ```
+- The base is always projected and in metres (PLAN D18): `crs="auto"` = local UTM; a feet-based CRS for the base is a
+  `ValueError`; sources in feet or degrees are reprojected onto it.
 - `resolution`: `"native"`, `"base"`, metres (float), or a string factor (`"2x"` = coarser, `"1/2"` = finer).
 - `resampling`: `"auto"` or any `rasterio.enums.Resampling` name.
 - `coarsen`: `"auto"`, `"mean"`, `"median"`, `"min"`, `"max"`, `"mode"`, `"nearest"`, `"phase-mean"`.
@@ -109,8 +116,8 @@ class Store:
 
 ### A4. The kinds table (`src/zarrscape/kinds.py`)
 
-`KINDS[kind] = {"coarsen": ..., "resampling_up": ..., "resampling_down": ..., "colormap": ..., "units": ...,
-"scale": ...}` for:
+`KINDS[kind]` is a frozen `KindInfo(name, coarsen, resampling_finer, resampling_coarser, colormap, units, step,
+value_range)` for each kind (approved by Anant on 2026-12-13; see QUESTIONS.md Q4):
 - `terrain` (mean, bilinear, average, terrain, m, 0.1);
 - `continuous` (mean, bilinear, average, viridis, None, auto);
 - `difference` (mean, bilinear, average, diverging centred on 0, None, auto);
@@ -118,7 +125,7 @@ class Store:
 - `fraction` (mean, bilinear, average, greens 0–1, None, 0.0001);
 - `phase` (phase-mean, nearest, phase-mean, cyclic, rad, 0.0001): wrapped phase must never be interpolated across
   the ±π jump; going coarser uses the circular mean;
-- `categorical` (mode, nearest, mode, classes, None, 1).
+- `categorical` (mode, nearest, mode, categorical (the class colours), None, 1).
 
 `kind_info(kind)` raises `ValueError` for an unknown kind, naming the valid kinds (PLAN D15).
 `pick_scale(values, kind, precision="auto")` picks an int16 scale and offset that fit the data's range:
@@ -138,7 +145,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | --- | --- | --- | --- |
 | 0 | Project setup + the quality gate (private GitHub repo, CI workflow, pre-commit, coverage, mypy) | – | ✅ 2026-12-13 |
 | 1 | kinds.py + pyramid.py | 0 | 🟨 2026-12-13 |
-| 2 | grid.py | 0 | ⬜ |
+| 2 | grid.py | 0 | 🟨 2026-12-13 |
 | 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ⬜ |
 | 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | ⬜ |
 | 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | ⬜ |
@@ -180,7 +187,8 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   - `pre-commit` blocks a local commit with a ruff error.
 
 ### WP1. kinds.py + pyramid.py
-- `kinds.py`: `KINDS`, `kind_info(kind)` (unknown kinds fall back to `continuous`), `pick_scale(values, kind)` (A4).
+- `kinds.py`: `KINDS`, `kind_info(kind)` (an unknown kind is a `ValueError`), `pick_scale(values, kind, precision)`
+  (A4).
 - `pyramid.py`:
   - `coarsen(block, how)`: 2 x 2 → 1, ignoring NaN, for every `coarsen` method in A2. Phase-mean = the angle of the
     mean of exp(i·phase). Mode on integers: ties go to the smaller value. Nearest: the first cell of the group
@@ -242,6 +250,8 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 - **Resumable:** a shard written completely is skipped on a rerun (`resume=True`). A crash mid-shard must not leave
   a shard that looks complete; write to a temp name, then rename.
 - Categorical files: read the GDAL colour table and category names when present into `classes`.
+- `phase-mean` going coarser isn't a GDAL method: reproject cos(phase) and sin(phase) with `average`, then take
+  the angle (atan2).
 - **Existing Zarr data (PLAN D17):** a Zarr array path, a `zarr.Array`, or a 2D xarray `DataArray` with a CRS
   (rioxarray-style `spatial_ref`, or CF `grid_mapping`) as `source`, read block-wise like a file; float64
   stays float64 in the precise copy.

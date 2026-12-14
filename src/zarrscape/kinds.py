@@ -6,6 +6,7 @@ overridden per layer (``Store.add_layer(..., resampling=..., coarsen=..., colorm
 """
 
 import math
+import numbers
 import warnings
 from dataclasses import dataclass
 
@@ -94,15 +95,16 @@ def nice_step(smallest: float) -> float:
     >>> nice_step(7.4e-05)
     0.0001
     """
-    if not smallest > 0:
-        raise ValueError(f"a step must be positive, got {smallest}")
+    if not (math.isfinite(smallest) and smallest > 0):
+        raise ValueError(f"a step must be a positive finite number, got {smallest}")
     power = 10.0 ** math.floor(math.log10(smallest))
     for multiple in (1.0, 2.0, 2.5, 5.0):
-        step = round(multiple * power, 15)
+        # 12 significant digits removes floating-point noise (0.30000000000000004) at any size of step
+        step = float(f"{multiple * power:.12g}")
         if step >= smallest * (1 - 1e-12):
             return step
     # anything above 5 x the power rounds up to the next power of ten
-    return round(10.0 * power, 15)
+    return float(f"{10.0 * power:.12g}")
 
 
 def pick_scale(values: ArrayLike, kind: str, precision: float | str = "auto") -> tuple[float, float]:
@@ -145,40 +147,49 @@ def pick_scale(values: ArrayLike, kind: str, precision: float | str = "auto") ->
     (0.0001, 2.4)
     """
     info = kind_info(kind)
-    numbers = np.asarray(values, dtype=np.float64)
-    with_data = numbers[np.isfinite(numbers)]
-    if precision != "auto" and not (isinstance(precision, int | float) and precision > 0):
-        raise ValueError(f'precision must be "auto" or a positive number, got {precision!r}')
+    values_array = np.asarray(values, dtype=np.float64)
+    with_data = values_array[np.isfinite(values_array)]
+    user_step_given = precision != "auto"
+    if user_step_given and not _is_positive_finite_number(precision):
+        raise ValueError(f'precision must be "auto" or a positive finite number, got {precision!r}')
 
     if with_data.size == 0:
         # no data at all: any valid step works
-        step = float(precision) if precision != "auto" else (info.step or 1.0)
+        step = _as_float(precision) if user_step_given else (info.step or 1.0)
         return (step, 0.0)
 
     lowest = float(with_data.min())
     highest = float(with_data.max())
     value_span = highest - lowest
+    if not math.isfinite(value_span):
+        raise ValueError(f"the data's range ({lowest:g} to {highest:g}) is too large to store")
 
     if kind == "categorical":
         return _categorical_scale(with_data, lowest, highest, precision)
 
-    offset = (lowest + highest) / 2
-    if precision != "auto":
-        step = float(precision)
-        if value_span / step > USABLE_CODES:
+    # halves first, so huge values can't overflow
+    middle = lowest / 2 + highest / 2
+    if user_step_given:
+        step = _as_float(precision)
+        if value_span > USABLE_CODES * step * (1 + 1e-9):
             smallest_step = nice_step(value_span / USABLE_CODES)
             raise ValueError(
                 f"the data spans {value_span:g} (from {lowest:g} to {highest:g}); a step of {step:g} needs "
                 f"{value_span / step:,.0f} int16 codes but only {USABLE_CODES:,} are usable. "
                 f"Choose a step of at least {smallest_step:g}."
             )
-        return (step, offset)
+        return (step, _offset_on_step(middle, step))
 
-    finest_fitting = nice_step(value_span / USABLE_CODES) if value_span > 0 else (info.step or 1.0)
+    # never finer than float64 can tell apart at the data's size: finer steps would only store rounding noise
+    float_resolution = float(np.spacing(max(abs(lowest), abs(highest))))
+    if value_span > 0:
+        finest_fitting = nice_step(max(value_span / USABLE_CODES, float_resolution))
+    else:
+        finest_fitting = info.step or 1.0
     if info.step is None:
-        return (finest_fitting, offset)
-    if value_span / info.step <= USABLE_CODES:
-        return (info.step, offset)
+        return (finest_fitting, _offset_on_step(middle, finest_fitting))
+    if value_span <= USABLE_CODES * info.step * (1 + 1e-9):
+        return (info.step, _offset_on_step(middle, info.step))
     warnings.warn(
         f"kind {kind!r}: the default step {info.step:g} can't hold a range of {value_span:g} "
         f"(from {lowest:g} to {highest:g}); storing at a step of {finest_fitting:g} instead. "
@@ -186,14 +197,34 @@ def pick_scale(values: ArrayLike, kind: str, precision: float | str = "auto") ->
         UserWarning,
         stacklevel=2,
     )
-    return (finest_fitting, offset)
+    return (finest_fitting, _offset_on_step(middle, finest_fitting))
+
+
+def _offset_on_step(middle: float, step: float) -> float:
+    """Put the offset on a multiple of the step, so values that lie on the step come back exactly."""
+    return round(middle / step) * step
+
+
+def _as_float(value: object) -> float:
+    """Turn a user's number into a Python float; a NumPy float32 0.01 becomes exactly 0.01, not 0.009999999776."""
+    if isinstance(value, np.floating) and value.dtype.itemsize < 8:
+        return float(str(value))
+    return float(value)  # type: ignore[arg-type]
+
+
+def _is_positive_finite_number(value: object) -> bool:
+    """Accept any real number type (Python or NumPy), but not booleans, infinity, NaN, zero or negatives."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    as_number = float(value)
+    return math.isfinite(as_number) and as_number > 0
 
 
 def _categorical_scale(
     with_data: np.ndarray, lowest: float, highest: float, precision: float | str
 ) -> tuple[float, float]:
     """Categories are stored exactly: step 1, codes shifted only when they don't fit int16 as they are."""
-    if precision not in ("auto", 1, 1.0):
+    if precision != "auto" and not (_is_positive_finite_number(precision) and _as_float(precision) == 1.0):
         raise ValueError(f"categorical layers are stored exactly (step 1); got precision={precision!r}")
     if not np.array_equal(with_data, np.round(with_data)):
         raise ValueError("categorical layers need whole-number class values")

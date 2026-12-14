@@ -305,6 +305,7 @@ This replaces the mixed way of working agreed earlier the same day.
 | D14 | Precise data | display tiles are always int16; a full-precision copy of every layer (the source's own type, e.g. float64, level 0 only) is kept in the store by default (`precise=False` to save space); `store.read(key, precise=True)`; the viewer shows a tapped cell's exact value from it (Anant, 2026-12-13) |
 | D15 | Errors vs warnings | errors: an unknown kind, values that don't fit a precision the user set, anything that would clip or drop values. Warning + auto-fit: a kind's default step that can't fit the data's range (Anant, 2026-12-13) |
 | D16 | `nearest` coarsening | the first cell of the 2 x 2 group that has data (top-left first); `mode` ties go to the smaller value (Anant, 2026-12-13) |
+| D18 | The base's coordinates | always projected and in metres: `crs="auto"` = the local UTM zone; files in feet (e.g. State Plane) are reprojected to metres; a feet-based base CRS is an error; another metre-based CRS (e.g. Albers for continent-sized areas) may be chosen explicitly. Grids are north-up only; rotated or upside-down sources are reprojected by the readers (Anant, 2026-12-13) |
 | D17 | Existing Zarr data | existing Zarr arrays and xarray DataArrays (e.g. float64) are inputs in v0 (moved from v1) (Anant, 2026-12-13) |
 
 **Still to decide (before Dec 27):**

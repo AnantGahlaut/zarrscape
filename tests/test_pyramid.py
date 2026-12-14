@@ -11,7 +11,6 @@ from zarrscape.pyramid import (
     RESERVED,
     blocks,
     coarsen,
-    coarsen_blockwise,
     coarser_shape,
     level_shapes,
     pack,
@@ -45,6 +44,26 @@ def test_odd_rows_and_columns_make_half_groups_at_the_edges(how):
     assert result.shape == (2, 3)
     # the bottom-right half group holds only the corner cell 1.4
     assert result[1, 2] == pytest.approx(1.4)
+
+
+def test_a_two_cell_half_group_at_the_edge():
+    values = [[0.4], [0.9]]
+    assert coarsen(values, "mean")[0, 0] == pytest.approx(0.65)
+    assert coarsen(values, "mode").tolist() == [[0.4]]
+    assert coarsen(values, "nearest").tolist() == [[0.4]]
+    assert coarsen(values, "median")[0, 0] == pytest.approx(0.65)
+
+
+@pytest.mark.parametrize("how", COARSEN_METHODS)
+def test_a_block_with_no_data_at_all_coarsens_to_no_data(how):
+    result = coarsen(np.full((7, 9), np.nan), how)
+    assert result.shape == (4, 5)
+    assert np.isnan(result).all()
+
+
+def test_coarsening_refuses_infinity():
+    with pytest.raises(ValueError, match="infinity"):
+        coarsen([[float("inf"), 1.0], [2.0, 3.0]], "mean")
 
 
 def test_mean_of_a_full_group_and_a_partial_group():
@@ -86,6 +105,22 @@ def test_phase_mean_of_nearby_angles_is_their_angle():
     assert result[0, 0] == pytest.approx(0.2, abs=1e-12)
 
 
+def test_median_with_one_two_and_three_cells_of_data():
+    assert coarsen([[5.0, NAN], [NAN, NAN]], "median").tolist() == [[5.0]]
+    assert coarsen([[5.0, 9.0], [NAN, NAN]], "median").tolist() == [[7.0]]
+    assert coarsen([[5.0, 9.0], [1.0, NAN]], "median").tolist() == [[5.0]]
+
+
+def test_a_large_block_is_worked_in_strips_with_the_same_answer():
+    random = np.random.default_rng(seed=11)
+    block = random.normal(size=(1203, 301))  # more than one 256-row strip of output, odd sizes
+    block[random.random(size=block.shape) < 0.2] = np.nan
+    for how in ("mean", "median", "max"):
+        strips = coarsen(block, how)
+        one_strip = np.vstack([coarsen(block[start : start + 512], how) for start in range(0, 1203, 512)])
+        assert np.array_equal(strips, one_strip, equal_nan=True)
+
+
 def test_unknown_method_and_wrong_dimensions_are_errors():
     with pytest.raises(ValueError, match="unknown coarsen method 'average'"):
         coarsen([[1.0, 2.0]], "average")
@@ -96,6 +131,7 @@ def test_unknown_method_and_wrong_dimensions_are_errors():
 def test_level_shapes_stop_at_the_first_level_that_fits_one_tile():
     assert level_shapes((5515, 5059)) == [(5515, 5059), (2758, 2530), (1379, 1265), (690, 633), (345, 317), (173, 159)]
     assert level_shapes((100, 80)) == [(100, 80)]
+    assert level_shapes((257, 1)) == [(257, 1), (129, 1)]
     assert coarser_shape((3, 5)) == (2, 3)
 
 
@@ -115,17 +151,29 @@ def test_blocks_need_an_even_positive_size():
         list(blocks((10, 10), 0))
 
 
+def coarsen_block_by_block(level, how, block_size):
+    """Coarsen a level one block at a time, as the store's builder does."""
+    coarser = np.full(coarser_shape(level.shape), np.nan)
+    for row_slice, col_slice in blocks(level.shape, block_size):
+        part = coarsen(level[row_slice, col_slice], how)
+        row_start = row_slice.start // 2
+        col_start = col_slice.start // 2
+        coarser[row_start : row_start + part.shape[0], col_start : col_start + part.shape[1]] = part
+    return coarser
+
+
+@pytest.mark.parametrize("shape", [(3000, 2500), (1001, 777)])
 @pytest.mark.parametrize("how", COARSEN_METHODS)
-def test_block_by_block_equals_the_whole_level_at_once(how):
+def test_block_by_block_equals_the_whole_level_at_once(how, shape):
     random = np.random.default_rng(seed=7)
-    level = random.normal(size=(3000, 2500))
+    level = random.normal(size=shape)
     if how == "mode":
-        level = np.round(random.uniform(0, 5, size=(3000, 2500)))
+        level = np.round(random.uniform(0, 5, size=shape))
     if how == "phase-mean":
-        level = random.uniform(-math.pi, math.pi, size=(3000, 2500))
-    level[random.random(size=level.shape) < 0.1] = np.nan
+        level = random.uniform(-math.pi, math.pi, size=shape)
+    level[random.random(size=shape) < 0.1] = np.nan
     whole = coarsen(level, how)
-    block_by_block = coarsen_blockwise(level, how, block_size=512)
+    block_by_block = coarsen_block_by_block(level, how, block_size=512 if shape[0] > 2000 else 128)
     assert np.array_equal(whole, block_by_block, equal_nan=True)
 
 
@@ -153,11 +201,17 @@ def test_pack_refuses_values_that_do_not_fit_instead_of_clipping():
         pack([(MIN_STORED - 1) * 0.1], scale=0.1, offset=0.0)
 
 
-def test_pack_refuses_infinity_and_a_bad_scale():
+def test_pack_refuses_infinity_and_a_bad_scale_or_offset():
     with pytest.raises(ValueError, match="infinity"):
         pack([1.0, float("inf")], scale=0.1, offset=0.0)
-    with pytest.raises(ValueError, match="scale must be positive"):
-        pack([1.0], scale=0.0, offset=0.0)
+    for bad_scale in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="scale must be a positive finite number"):
+            pack([1.0], scale=bad_scale, offset=0.0)
+    for bad_offset in (float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="offset must be a finite number"):
+            pack([1.0], scale=1.0, offset=bad_offset)
+    with pytest.raises(ValueError, match="scale must be a positive finite number"):
+        unpack([1], scale=float("nan"), offset=0.0)
 
 
 def test_pack_of_only_no_data_is_all_no_data():

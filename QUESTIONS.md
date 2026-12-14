@@ -40,3 +40,13 @@ Recommendation: A (private, so nothing is public until you decide). It needs Q1'
 Blocking: cross-platform testing only; everything else continues.
 **Answer (2026-12-13):** use GitHub's workflow as the gate (no local CI script). The repo is created in WP0, and
 agents have standing permission to push to it (private only; public, releases and PyPI still need an OK).
+
+## Q4 (2026-12-13, WP1): the kinds table's shape (interface A4)
+Context: WP1 implemented A4 as a frozen dataclass `KindInfo` with `resampling_finer` / `resampling_coarser` / `step` /
+`value_range`, and the phase kind maps with nearest (finer) and the circular mean (coarser). The first draft of A4
+said a dict with `resampling_up` / `resampling_down` / `scale`, and bilinear for phase.
+Options: A: keep the dataclass and Anant's approved table (the defaults he reviewed on 2026-12-13) · B: revert to the
+draft.
+Recommendation: A.
+Blocking: nothing.
+**Answer (2026-12-13):** A. Anant approved the table ("okay as is") in the session; TASKS.md A4 now matches the code.
