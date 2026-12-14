@@ -59,9 +59,16 @@ class Grid:
     def __init__(self, crs: CRS | int | str, transform: Sequence[float], shape: Sequence[int]) -> None:
         """Check the inputs and store them in their canonical types."""
         canonical_crs = crs if isinstance(crs, CRS) else CRS.from_user_input(crs)
-        if len(transform) < 6:
-            raise ValueError(f"transform needs 6 numbers (a, b, c, d, e, f), got {len(transform)}")
+        if not (canonical_crs.is_projected or canonical_crs.is_geographic):
+            raise ValueError(f"a grid needs a projected or geographic CRS, got {canonical_crs.name!r}")
+        if len(transform) not in (6, 9) or (len(transform) == 9 and tuple(transform[6:]) != (0, 0, 1)):
+            raise ValueError(
+                "transform needs the 6 numbers (a, b, c, d, e, f), or an affine's 9 ending in (0, 0, 1); "
+                f"got {transform}"
+            )
         a, b, c, d, e, f = (float(number) for number in transform[:6])
+        if not all(math.isfinite(number) for number in (a, b, c, d, e, f)):
+            raise ValueError(f"transform numbers must be finite, got {(a, b, c, d, e, f)}")
         if b != 0 or d != 0:
             raise ValueError("rotated or sheared grids aren't supported; reproject the data onto a north-up grid")
         if not (a > 0 and e < 0):
@@ -78,6 +85,10 @@ class Grid:
         object.__setattr__(self, "crs", canonical_crs)
         object.__setattr__(self, "transform", (a, b, c, d, e, f))
         object.__setattr__(self, "shape", (int(rows), int(cols)))
+
+    def __hash__(self) -> int:
+        """Hash consistently with ``==``: equal grids have equal transforms and shapes (CRSs compare by meaning)."""
+        return hash((self.transform, self.shape))
 
     @classmethod
     def from_raster(cls, path: str | Path) -> "Grid":
@@ -127,13 +138,15 @@ class Grid:
         xmin, ymin, xmax, ymax = bounds
         if not (xmax > xmin and ymax > ymin):
             raise ValueError(f"bounds must have xmax > xmin and ymax > ymin, got {bounds}")
-        # snap outward to whole cells; the tiny allowance stops floating-point noise adding a whole extra cell
-        left = math.floor(xmin / cell + 1e-9) * cell
-        bottom = math.floor(ymin / cell + 1e-9) * cell
-        right = math.ceil(xmax / cell - 1e-9) * cell
-        top = math.ceil(ymax / cell - 1e-9) * cell
-        cols = round((right - left) / cell)
-        rows = round((top - bottom) / cell)
+        # snap outward to whole cells; a corner already on a whole cell (to within floating-point noise) stays put
+        left_cells = _snap_to_cells(xmin, cell, rounding=math.floor)
+        bottom_cells = _snap_to_cells(ymin, cell, rounding=math.floor)
+        right_cells = _snap_to_cells(xmax, cell, rounding=math.ceil)
+        top_cells = _snap_to_cells(ymax, cell, rounding=math.ceil)
+        cols = right_cells - left_cells
+        rows = top_cells - bottom_cells
+        left = left_cells * cell
+        top = top_cells * cell
         return cls(crs, (cell, 0.0, left, 0.0, -cell, top), (rows, cols))
 
     @staticmethod
@@ -143,8 +156,8 @@ class Grid:
         Raises
         ------
         ValueError
-            Outside UTM's range (longitudes -180 to 180, latitudes 80 S to 84 N); there, choose a polar CRS such as
-            EPSG:3413 or EPSG:3031.
+            For a longitude outside -180 to 180, or a latitude outside UTM's 80 S to 84 N (there, choose a polar CRS
+            such as EPSG:3413 or EPSG:3031).
 
         Examples
         --------
@@ -153,7 +166,9 @@ class Grid:
         >>> Grid.utm_crs(-70.6, -33.4).to_epsg()
         32719
         """
-        if not (-180 <= lon <= 180 and -80 <= lat <= 84):
+        if not -180 <= lon <= 180:
+            raise ValueError(f"longitude {lon} is outside -180 to 180")
+        if not -80 <= lat <= 84:
             raise ValueError(
                 f"({lon}, {lat}) is outside the UTM zones (latitudes -80 to 84); "
                 "choose a polar CRS such as EPSG:3413 (north) or EPSG:3031 (south)"
@@ -231,7 +246,8 @@ class Grid:
     def factor_to(self, other: "Grid") -> Fraction:
         """Give the factor between this grid's cells and ``other``'s.
 
-        ``other`` lines up with ``self.scaled(factor)``.
+        ``other``'s cells line up with ``self.scaled(factor)``'s cells; the shapes may differ (a layer may cover only
+        part of the base, checked by the store).
 
         Raises
         ------
@@ -262,6 +278,18 @@ class Grid:
         if factor is None or _whole_or_inverse_whole(height_ratio) != factor:
             raise ValueError(
                 f"the cell sizes {self.cell} and {other.cell} aren't a whole number (or 1 / a whole number) apart"
+            )
+        # a tiny ratio error grows across many cells: the far corners must still agree to within the tolerance
+        expected_width = self.cell[0] * float(factor)
+        expected_height = self.cell[1] * float(factor)
+        far_corner_gap = max(
+            abs(other.cell[0] - expected_width) * other.shape[1],
+            abs(other.cell[1] - expected_height) * other.shape[0],
+        )
+        if far_corner_gap > tolerance:
+            raise ValueError(
+                f"the cell sizes {self.cell} and {other.cell} are nearly but not exactly {factor} apart: the grids "
+                f"drift {far_corner_gap:g} apart by their far corner"
             )
         return factor
 
@@ -325,18 +353,21 @@ class Grid:
         return inside
 
     def to_json(self) -> dict[str, Any]:
-        """Describe the grid for ``zarrscape.json``: ``{"crs_wkt", "epsg", "transform", "shape"}``."""
+        """Describe the grid for ``zarrscape.json``: ``{"crs_wkt", "epsg", "transform", "shape"}``.
+
+        ``epsg`` is given only for an exact match (for people and other tools); the WKT is what rebuilds the CRS.
+        """
         return {
             "crs_wkt": self.crs.to_wkt(),
-            "epsg": self.crs.to_epsg(),
+            "epsg": self.crs.to_epsg(min_confidence=100),
             "transform": list(self.transform),
             "shape": list(self.shape),
         }
 
     @classmethod
     def from_json(cls, description: dict[str, Any]) -> "Grid":
-        """Rebuild a grid from :meth:`to_json`'s description (the EPSG code when there is one, else the WKT)."""
-        crs = CRS.from_epsg(description["epsg"]) if description.get("epsg") else CRS.from_wkt(description["crs_wkt"])
+        """Rebuild a grid from :meth:`to_json`'s description (from the WKT, so the CRS comes back exactly)."""
+        crs = CRS.from_wkt(description["crs_wkt"])
         transform = [float(number) for number in description["transform"]]
         rows, cols = description["shape"]
         return cls(crs, transform, (int(rows), int(cols)))
@@ -349,3 +380,16 @@ def _whole_or_inverse_whole(ratio: float) -> Fraction | None:
         return Fraction(whole) if abs(ratio - whole) <= ALIGNMENT_TOLERANCE * whole else None
     whole = round(1 / ratio)
     return Fraction(1, whole) if abs(1 / ratio - whole) <= ALIGNMENT_TOLERANCE * whole else None
+
+
+def _snap_to_cells(value: float, cell: float, rounding: Any) -> int:
+    """Give ``value`` in whole cells.
+
+    A value on a whole cell (to within floating-point noise) stays there; others are rounded with ``rounding``
+    (``math.floor`` or ``math.ceil``).
+    """
+    in_cells = value / cell
+    nearest = round(in_cells)
+    if abs(in_cells - nearest) <= ALIGNMENT_TOLERANCE:
+        return int(nearest)
+    return int(rounding(in_cells))

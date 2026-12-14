@@ -36,7 +36,8 @@ class Grid:
     def to_xy(self, rows, cols) -> tuple[np.ndarray, np.ndarray]          # cell centres
     def to_rowcol(self, x, y) -> tuple[np.ndarray, np.ndarray]           # also for points outside (rows may be < 0)
     def contains(self, x, y) -> np.ndarray                               # True where a point falls inside the grid
-    def factor_to(self, other: "Grid") -> Fraction                       # other == self.scaled(factor); ValueError if not aligned
+    def factor_to(self, other: "Grid") -> Fraction                       # other's cells line up with self.scaled(factor)'s
+                                                                         # (shapes may differ); ValueError if not
     metres_per_unit: float | None                     # property: 1.0 for metres, 0.3048... for feet, None for degrees
     is_geographic: bool                               # property: True for latitude / longitude grids
     def to_json(self) -> dict                         # {"crs_wkt", "epsg" (or None), "transform", "shape"}

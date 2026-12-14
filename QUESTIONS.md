@@ -50,3 +50,12 @@ draft.
 Recommendation: A.
 Blocking: nothing.
 **Answer (2026-12-13):** A. Anant approved the table ("okay as is") in the session; TASKS.md A4 now matches the code.
+
+## Q5 (2026-12-13, WP2): does `factor_to` / `aligned` compare shapes?
+Context: A1 first said "other == self.scaled(factor)", which would also require the same shape. A layer can cover only
+part of the base (e.g. a LiDAR flight inside a larger DEM), so the grid compares only whether the cells line up; the
+store checks extents separately.
+Options: A: cells only (shapes may differ) · B: cells and shape.
+Recommendation: A. A1's comment now says so.
+Blocking: nothing (WP3 builds on A; easy to tighten if Anant prefers B).
+**Answer:**

@@ -7,6 +7,7 @@ from pyproj import CRS
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_origin
 
+import zarrscape
 from zarrscape.grid import Grid
 
 BANNER = Grid(6340, (3.0, 0.0, 637332.5, 0.0, -3.0, 4911543.0), (5515, 5059))
@@ -23,6 +24,26 @@ def test_the_crs_can_be_given_as_a_code_a_string_wkt_or_a_crs():
     assert isinstance(as_code.crs, CRS)
     assert as_code.transform == transform
     assert as_code.shape == (5, 5)
+
+
+def test_grid_is_part_of_the_public_package():
+    assert zarrscape.Grid is Grid
+
+
+def test_an_affine_with_nine_numbers_is_accepted():
+    affine_nine = (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0, 0.0, 0.0, 1.0)
+    assert Grid(32611, affine_nine, (5, 5)) == SMALL
+
+
+def test_non_finite_numbers_wrong_lengths_and_non_map_crs_are_refused():
+    with pytest.raises(ValueError, match="must be finite"):
+        Grid(32611, (3.0, 0.0, float("nan"), 0.0, -3.0, 5e6), (2, 2))
+    with pytest.raises(ValueError, match="6 numbers"):
+        Grid(32611, (3.0, 0.0, 0.0, 0.0, -3.0, 5e6, 7.0), (2, 2))
+    with pytest.raises(ValueError, match="6 numbers"):
+        Grid(32611, (3.0, 0.0, 0.0, 0.0, -3.0, 5e6, 0.0, 0.0, 2.0), (2, 2))
+    with pytest.raises(ValueError, match="projected or geographic CRS"):
+        Grid(5703, SMALL.transform, (5, 5))  # NAVD88 height: a vertical CRS
 
 
 def test_rotated_sheared_and_upside_down_grids_are_refused():
@@ -50,6 +71,26 @@ def test_grids_are_immutable_and_hashable():
     assert {SMALL: "small"}[Grid(32611, SMALL.transform, (5, 5))] == "small"
 
 
+def test_equal_grids_built_different_ways_hash_the_same(tmp_path):
+    path = tmp_path / "small.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=5,
+        width=5,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32611",
+        transform=from_origin(600000.0, 5000000.0, 10.0, 10.0),
+    ) as file:
+        file.write(np.zeros((1, 5, 5), dtype="uint8"))
+    from_file = Grid.from_raster(path)
+    assert from_file == SMALL
+    assert hash(from_file) == hash(SMALL)
+    assert len({from_file, SMALL}) == 1
+
+
 def test_cell_and_bounds():
     assert BANNER.cell == (3.0, 3.0)
     assert BANNER.bounds == (637332.5, 4894998.0, 652509.5, 4911543.0)
@@ -71,6 +112,27 @@ def test_from_raster_reads_the_grid_without_the_pixels(tmp_path):
         file.write(np.zeros((1, 4, 7), dtype="float32"))
     grid = Grid.from_raster(path)
     assert grid == Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (4, 7))
+
+
+def test_from_raster_never_reads_the_pixels(tmp_path):
+    # 200,000 x 200,000 float32 would be 160 GB to read; the sparse file is tiny and its grid comes back at once
+    path = tmp_path / "huge.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=200_000,
+        width=200_000,
+        count=1,
+        dtype="float32",
+        crs="EPSG:32611",
+        transform=from_origin(600000.0, 5000000.0, 1.0, 1.0),
+        tiled=True,
+        sparse_ok=True,
+    ):
+        pass
+    assert path.stat().st_size < 50_000_000
+    assert Grid.from_raster(path).shape == (200_000, 200_000)
 
 
 def test_from_raster_refuses_a_file_without_coordinates(tmp_path):
@@ -98,6 +160,28 @@ def test_from_bounds_keeps_corners_that_are_already_on_whole_cells():
     assert grid.shape == (10, 10)
 
 
+def test_from_bounds_keeps_tenth_of_a_metre_corners_at_utm_northings():
+    random = np.random.default_rng(seed=5)
+    for _ in range(2000):
+        left_cells = int(random.integers(1_000_000, 9_000_000))
+        bottom_cells = int(random.integers(1_000_000, 50_000_000))
+        width_cells = int(random.integers(1, 500))
+        height_cells = int(random.integers(1, 500))
+        bounds = (
+            left_cells * 0.1,
+            bottom_cells * 0.1,
+            (left_cells + width_cells) * 0.1,
+            (bottom_cells + height_cells) * 0.1,
+        )
+        assert Grid.from_bounds(32611, bounds, cell=0.1).shape == (height_cells, width_cells)
+
+
+def test_from_bounds_snaps_negative_coordinates_outward():
+    grid = Grid.from_bounds(3031, (-12.5, -27.0, 7.5, -3.0), cell=10.0)
+    assert grid.bounds == (-20.0, -30.0, 10.0, 0.0)
+    assert grid.shape == (3, 3)
+
+
 def test_from_bounds_checks_the_cell_and_the_bounds():
     with pytest.raises(ValueError, match="cell must be positive"):
         Grid.from_bounds(32611, (0.0, 0.0, 10.0, 10.0), cell=0.0)
@@ -122,7 +206,7 @@ def test_utm_crs_picks_the_standard_zone_and_hemisphere(lon, lat, epsg):
 def test_utm_crs_refuses_points_outside_the_utm_zones():
     with pytest.raises(ValueError, match="polar CRS"):
         Grid.utm_crs(10.0, 85.0)
-    with pytest.raises(ValueError, match="polar CRS"):
+    with pytest.raises(ValueError, match="longitude 190.0 is outside -180 to 180"):
         Grid.utm_crs(190.0, 10.0)
 
 
@@ -141,6 +225,9 @@ def test_scaled_coarser_and_finer_keep_the_corner():
     assert coarser.shape == (2758, 2530)
     assert coarser.cell == (6.0, 6.0)
     assert (coarser.transform[2], coarser.transform[5]) == (637332.5, 4911543.0)
+    half = BANNER.scaled(Fraction(1, 2))
+    assert half.shape == (5515 * 2, 5059 * 2)
+    assert half.cell == (1.5, 1.5)
     finer = BANNER.scaled(Fraction(1, 3))
     assert finer.shape == (5515 * 3, 5059 * 3)
     assert finer.cell == (1.0, 1.0)
@@ -163,6 +250,21 @@ def test_factor_to_coarser_and_finer_grids():
     assert BANNER.factor_to(BANNER.scaled(5)) == Fraction(5)
     assert BANNER.factor_to(BANNER.scaled(Fraction(1, 3))) == Fraction(1, 3)
     assert BANNER.factor_to(BANNER) == Fraction(1)
+
+
+def test_factor_to_compares_cells_not_shapes():
+    # a layer may cover only part of the base: the store checks extents, the grid only that the cells line up
+    one_cell_at_six_metres = Grid(6340, (6.0, 0.0, 637332.5, 0.0, -6.0, 4911543.0), (1, 1))
+    assert BANNER.factor_to(one_cell_at_six_metres) == Fraction(2)
+
+
+def test_a_cell_size_that_drifts_across_a_huge_grid_does_not_line_up():
+    one_centimetre = Grid(32611, (0.01, 0.0, 0.0, 0.0, -0.01, 1e6), (100_000_000, 100_000_000))
+    almost_two_centimetres = Grid(32611, (0.02000002, 0.0, 0.0, 0.0, -0.02000002, 1e6), (50_000_000, 50_000_000))
+    with pytest.raises(ValueError, match="drift"):
+        one_centimetre.factor_to(almost_two_centimetres)
+    exactly_two = Grid(32611, (0.02, 0.0, 0.0, 0.0, -0.02, 1e6), (50_000_000, 50_000_000))
+    assert one_centimetre.factor_to(exactly_two) == Fraction(2)
 
 
 def test_factor_to_says_why_grids_do_not_line_up():
@@ -219,6 +321,14 @@ def test_json_round_trip_with_an_epsg_code():
     assert description["epsg"] == 6340
     assert description["shape"] == [5515, 5059]
     assert Grid.from_json(description) == BANNER
+
+
+def test_json_keeps_a_crs_that_only_resembles_an_epsg_code():
+    utm_on_grs80 = CRS.from_proj4("+proj=utm +zone=11 +ellps=GRS80 +units=m +no_defs")
+    grid = Grid(utm_on_grs80, (10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0), (3, 3))
+    description = grid.to_json()
+    assert description["epsg"] is None  # not "Mexico ITRF2008 / UTM zone 11N", a 70 % match
+    assert Grid.from_json(description) == grid
 
 
 def test_json_round_trip_with_a_crs_that_has_no_epsg_code():
