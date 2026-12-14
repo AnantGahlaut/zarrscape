@@ -51,22 +51,27 @@ class Grid:
 class Store:
     @classmethod
     def create(cls, path, base, *, base_kind="terrain", crs="auto", resolution="native", bounds=None,
-               resampling="auto", band=1, nodata="file", units="file", vertical_units="file", scale=1.0, offset=0.0,
-               title=None, overwrite=False, workers=None) -> "Store"
-        # base: a path / URL GDAL can open, or (array, Grid). Writes the base as a layer named "base" and,
-        # when base_kind == "terrain", sets it as the ground.
+               bounds_crs="store", resampling="auto", band=1, nodata="file", units="file", vertical_units="file",
+               scale=1.0, offset=0.0, title=None, overwrite=False, tiles_per_shard=64, compression_level=6,
+               precision="auto", precise=True, transform=None, label=None, workers=None) -> "Store"
+        # base: anything add_layer takes that has a CRS. Writes the base as a layer named "base" and, when
+        # base_kind == "terrain", sets it as the ground. Rerunning an unfinished create finishes it.
     @classmethod
     def open(cls, path) -> "Store"
     def add_layer(self, key, source, *, kind="continuous", resolution="base", resampling="auto", coarsen="auto",
                   levels="auto", classes=None, colormap=None, range=None, date=None, band=1, nodata="file",
-                  units="file", scale=1.0, offset=0.0, precision="auto", precise=True, transform=None, label=None,
-                  workers=None, resume=True) -> None
+                  units="file", vertical_units="file", scale=1.0, offset=0.0, precision="auto", precise=True,
+                  transform=None, label=None, workers=None, resume=True) -> None
         # source: a path / URL GDAL can open, a Zarr array path ("data.zarr/sst"), a zarr.Array, an xarray DataArray
-        # (2D, with a CRS), or (array, Grid). precision: "auto" or the int16 step to use (e.g. 0.01).
+        # (2D, with a CRS), or (array, Grid); an array without a CRS must have the base's shape.
+        # precision: "auto" or the int16 step to use (e.g. 0.01).
         # precise: keep a full-precision copy of level 0 in the source's own dtype (PLAN D14)
+        # levels: "auto" or explicit cell sizes, e.g. [3, 6, 15, 30, 60, 99] (whole multiples of the first)
     def set_ground(self, key) -> None
-    def rebuild(self, *, resolution=None, workers=None) -> None       # every layer from its recipe
-    def rebuild_layer(self, key, **changes) -> None                   # one layer, with changed choices
+    def rebuild(self, resolution=None, *, workers=None, sources=None, transforms=None) -> None
+        # every layer from its recipe, beside the store, then swapped in; sources / transforms = {key: ...} for
+        # what a recipe can't keep (arrays, functions)
+    def rebuild_layer(self, key, *, workers=None, resume=True, **changes) -> None   # one layer, changed choices
     def remove_layer(self, key) -> None
     def describe(self) -> str                                         # readable table
     def read(self, key, level=0, window=None, precise=False) -> np.ndarray   # NaN = no data; precise=True reads the
@@ -77,7 +82,10 @@ class Store:
 - The base is always projected and in metres (PLAN D18): `crs="auto"` = local UTM; a feet-based CRS for the base is a
   `ValueError`; sources in feet or degrees are reprojected onto it.
 - `resolution`: `"native"`, `"base"`, metres (float), or a string factor (`"2x"` = coarser, `"1/2"` = finer).
-- `resampling`: `"auto"` or any `rasterio.enums.Resampling` name.
+- `bounds_crs`: `"store"`, `"lonlat"` or any EPSG / WKT (PLAN D23).
+- `vertical_units`: terrain only; `"file"` (the band's unit tag, then the vertical CRS; an error if neither says and the
+  map is in feet, PLAN D21), `"m"`, `"ft"`, `"us-ft"`, ...
+- `resampling`: `"auto"` or any `rasterio.enums.Resampling` name, or `"phase-mean"`.
 - `coarsen`: `"auto"`, `"mean"`, `"median"`, `"min"`, `"max"`, `"mode"`, `"nearest"`, `"phase-mean"`.
 - Several layers with the **same key and different dates** are stored as `key@YYYY-MM-DD` and grouped by the viewer.
 - A `transform` callable is not saved: its recipe records `"transform": "python callable (not saved)"`, and
@@ -99,8 +107,10 @@ class Store:
       "scale_factor": 0.1, "add_offset": 2285.0, "colormap": "terrain", "range": [1830.0, 2673.8],
       "stats": {"p2": 1830.0, "p98": 2673.8, "min": 1616.2, "max": 2833.3, "valid_fraction": 0.67},
       "classes": null,
-      "recipe": {"source": "dem.tif", "band": 1, "crs": "auto -> EPSG:32611", "resolution": "native",
-                 "resampling": "bilinear", "coarsen": "mean", "nodata": -9999, "scale": 1.0, "offset": 0.0},
+      "recipe": {"source": "dem.tif", "band": 1, "crs": "auto -> EPSG:32611 (local UTM)",
+                 "resolution": "native -> 3 m", "resampling": "auto -> bilinear (...)", "coarsen": "mean",
+                 "levels": "auto", "nodata": -9999, "scale": 1.0, "offset": 0.0,
+                 "arguments": {"source": "dem.tif", "resolution": "native", "...": "the choices as given"}},
       "levels": [{"path": "base/0", "cell": 3.0, "shape": [5515, 5059]},
                  {"path": "base/1", "cell": 6.0, "shape": [2758, 2530]}],
       "precise": {"path": "base/precise", "dtype": "float64", "cell": 3.0, "shape": [5515, 5059]}
@@ -111,6 +121,9 @@ class Store:
 - `precise` is null when the layer has no full-precision copy. It is sharded like the display levels (256 x 256 tiles,
   64 x 64 per shard, gzip), so the viewer can read one cell's exact value with two range requests.
 - `classes` (categorical only): `[{"value": 41, "name": "Deciduous forest", "color": "#68ab5f"}, ...]`.
+- `levels`: each level's cell is a whole multiple of level 0's: 1, 2, 4, ... for the auto pyramid, or any list
+  (e.g. 3, 6, 15, 30 m); a level's shape is level 0's divided by that multiple, rounded up.
+- `recipe` holds readable notes (what "auto" became) and `arguments`, the choices as given, which `rebuild` reruns.
 - Every array has the same origin as the base grid. Tile size 256 x 256, shard 64 x 64 tiles (16,384 cells),
   shard key `"<path>/c/<shard_row>/<shard_col>"`, sharding index at the end (`offset`, `nbytes` as uint64 per tile,
   C order, then 4 bytes crc32c). An empty tile has both = 2^64 - 1. A missing shard file = no data.

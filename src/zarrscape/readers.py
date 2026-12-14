@@ -1000,12 +1000,8 @@ class MappedRaster:
         """Find the source rows and columns a block needs, with a margin for the kernel (None if it needs none)."""
         bounds = self._block_bounds(rows, cols)
         if self.raster.crs != self.target.crs:
-            try:
-                bounds = transform_bounds(self.target.crs, self.raster.crs, *bounds, densify_pts=DENSIFY_POINTS)
-            except Exception:  # a block outside where the source's CRS is defined
-                return None
-        if not all(math.isfinite(number) for number in bounds):
-            return None
+            # only blocks near the source's area get here (may_have_data), so the move is well defined
+            bounds = transform_bounds(self.target.crs, self.raster.crs, *bounds, densify_pts=DENSIFY_POINTS)
         to_pixels = ~self.raster.transform
         corners = [to_pixels @ (x, y) for x in (bounds[0], bounds[2]) for y in (bounds[1], bounds[3])]
         source_rows, source_cols = self.raster.shape

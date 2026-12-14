@@ -54,6 +54,16 @@ from zarrscape.readers import layer_grid as choose_layer_grid
 FORMAT_VERSION = "0.1"
 DESCRIPTION_FILE = "zarrscape.json"
 BUILD_FOLDER = "_build"  # unfinished layer builds: progress, settings and temporary full-precision levels
+REBUILD_FOLDER = "_rebuild"  # a layer being rebuilt is written here, then swapped in when finished
+# the add_layer choices a recipe keeps, and the extra ones of Store.create
+LAYER_CHOICES = (
+    "kind", "resolution", "resampling", "coarsen", "levels", "classes", "colormap", "range", "date", "band", "nodata",
+    "units", "vertical_units", "scale", "offset", "precision", "precise", "label",
+)  # fmt: skip
+BASE_CHOICES = (
+    "base_kind", "crs", "resolution", "bounds", "bounds_crs", "resampling", "band", "nodata", "units",
+    "vertical_units", "scale", "offset", "precision", "precise", "label",
+)  # fmt: skip
 BASE_KEY = "base"
 SAMPLE_SIZE = 1_000_000  # cells sampled for the colour statistics (min and max are exact)
 PIECE_SIZE = 4096  # a worker reads, packs and writes this many cells per side at a time
@@ -221,7 +231,6 @@ class Store:
             base_grid, notes = choose_base_grid(
                 raster, crs=crs, resolution=resolution, bounds=bounds, bounds_crs=bounds_crs
             )
-            _check_base_grid(base_grid)
             info = kind_info(base_kind)
             method, notes["resampling"] = choose_resampling(
                 resampling, info, source_cell(raster, base_grid.crs), base_grid.cell[0]
@@ -477,6 +486,62 @@ class Store:
         """
         if key.lower() == BASE_KEY:
             raise ValueError(f"{BASE_KEY!r} is the base's key; choose another name")
+        self._add_layer(
+            key,
+            source,
+            kind=kind,
+            resolution=resolution,
+            resampling=resampling,
+            coarsen=coarsen,
+            levels=levels,
+            classes=classes,
+            colormap=colormap,
+            range=range,
+            date=date,
+            band=band,
+            nodata=nodata,
+            units=units,
+            vertical_units=vertical_units,
+            scale=scale,
+            offset=offset,
+            precision=precision,
+            precise=precise,
+            transform=transform,
+            label=label,
+            workers=workers,
+            resume=resume,
+            replacing=False,
+        )
+
+    def _add_layer(
+        self,
+        key: str,
+        source: Any,
+        *,
+        kind: str,
+        resolution: Any,
+        resampling: str,
+        coarsen: str,
+        levels: Any,
+        classes: dict[float, tuple[str, str]] | None,
+        colormap: str | None,
+        range: tuple[float, float] | None,
+        date: str | None,
+        band: int,
+        nodata: Any,
+        units: str | None,
+        vertical_units: str,
+        scale: float,
+        offset: float,
+        precision: float | str,
+        precise: bool,
+        transform: ValuesFunction | None,
+        label: str | None,
+        workers: int | None,
+        resume: bool,
+        replacing: bool,
+    ) -> None:
+        """Open a layer's source, map it onto its grid and build it (see :meth:`add_layer`)."""
         raster = open_raster(source, band=band)
         if raster is None:
             raster = array_raster(_plain_array(source, self._grid), self._grid)
@@ -535,6 +600,7 @@ class Store:
                 restart_hint="pass resume=False to start over",
                 notes={"resolution": resolution_note, "resampling": resampling_note},
                 arguments=arguments,
+                replacing=replacing,
             )
         finally:
             raster.close()
@@ -565,8 +631,12 @@ class Store:
         restart_hint: str,
         notes: dict[str, Any],
         arguments: dict[str, Any],
+        replacing: bool = False,
     ) -> None:
-        """Build one layer (the base or any other) from a mapped source and list it in the description."""
+        """Build one layer (the base or any other) from a mapped source and list it in the description.
+
+        With ``replacing``, the layer of the same key is rebuilt: the new one is written beside it and swapped in.
+        """
         # NumPy numbers (np.float32(0.5), np.int64(-9999)) become plain Python numbers, so zarrscape.json can hold them
         scale = _plain(scale)
         offset = _plain(offset)
@@ -575,7 +645,8 @@ class Store:
         if classes is not None:
             classes = {float(value): (str(class_name), str(colour)) for value, (class_name, colour) in classes.items()}
         key = _layer_key(name, date)
-        if any(layer["key"].lower() == key.lower() for layer in self._description["layers"]):
+        same_name = [layer["key"] for layer in self._description["layers"] if layer["key"].lower() == key.lower()]
+        if same_name and not (replacing and same_name == [key]):
             raise ValueError(f"layer {key!r} exists already; remove it first (remove_layer) to replace it")
         info = kind_info(kind)
         method = info.coarsen if coarsen_method == "auto" else coarsen_method
@@ -659,6 +730,7 @@ class Store:
             recipe=recipe,
             workers=workers,
             restart_hint=restart_hint,
+            folder=f"{REBUILD_FOLDER}/{key}" if replacing else None,
         )
         layer = builder.build(resume=resume)
         layer.update(
@@ -676,6 +748,9 @@ class Store:
         layer["colormap"] = colormap or info.colormap
         layer["classes"] = _class_list(classes, builder.class_values, raster.classes) if kind == "categorical" else None
         layer["range"] = list(colour_range) if colour_range is not None else _default_range(info, layer["stats"])
+        if replacing:
+            self._swap_in(layer)
+            return
         self._description["layers"].append(layer)
         try:
             self._write_description()
@@ -683,6 +758,158 @@ class Store:
             # the store on disk doesn't list the layer, so neither does this object
             self._description["layers"].remove(layer)
             raise
+
+    def _swap_in(self, layer: dict[str, Any]) -> None:
+        """Put a rebuilt layer in place of the old one (the folders swap in two quick renames)."""
+        key = layer["key"]
+        staging = self._path / REBUILD_FOLDER / key
+        retired = self._path / REBUILD_FOLDER / f"{key}.old"
+        shutil.rmtree(retired, ignore_errors=True)
+        if (self._path / key).exists():
+            os.replace(self._path / key, retired)
+        os.replace(staging, self._path / key)
+        old_layer = self._layer(key)
+        position = self._description["layers"].index(old_layer)
+        self._description["layers"][position] = layer
+        if self._description["ground"] == key and layer["kind"] != "terrain":
+            self._description["ground"] = None
+        self._write_description()
+        shutil.rmtree(retired, ignore_errors=True)
+        _remove_if_empty(self._path / REBUILD_FOLDER)
+        self._consolidate()
+
+    # ------------------------------------------------------------------ rebuilding from recipes
+    def rebuild_layer(self, key: str, *, workers: int | None = None, resume: bool = True, **changes: Any) -> None:
+        """Rebuild one layer from its recipe, with any of :meth:`add_layer`'s choices changed.
+
+        The new layer is written beside the old one and swapped in when it is finished, so a failure part-way
+        leaves the old layer as it was (and rerunning resumes the rebuild).
+
+        Parameters
+        ----------
+        key : str
+            The layer (``name`` or ``name@YYYY-MM-DD``); not the base (use :meth:`rebuild`).
+        workers, resume
+            As in :meth:`add_layer`.
+        **changes
+            Any of :meth:`add_layer`'s choices (e.g. ``resampling="nearest"``, ``resolution=30``). A layer made
+            from an array, not a path or URL, needs ``source=`` again, and one made with a ``transform`` function
+            needs ``transform=`` again: neither is saved in the store.
+
+        Raises
+        ------
+        ValueError
+            For the base, a missing source or transform, a change of date, or the errors of :meth:`add_layer`.
+        TypeError
+            For a choice :meth:`add_layer` doesn't have.
+        """
+        if key == BASE_KEY:
+            raise ValueError("the base is rebuilt with rebuild(), which moves every layer onto the new base")
+        layer = self._layer(key)
+        arguments = layer["recipe"]["arguments"]
+        unknown = sorted(set(changes) - set(LAYER_CHOICES) - {"source", "transform"})
+        if unknown:
+            raise TypeError(f"rebuild_layer has no choice {', '.join(unknown)}; see add_layer for the choices")
+        if "date" in changes and changes["date"] != layer["date"]:
+            raise ValueError("a rebuild keeps the layer's date; add a new layer for another date")
+        source = changes.pop("source", arguments["source"])
+        transform = changes.pop("transform", None)
+        _check_rebuildable(key, source, arguments["transform"], transform)
+        choices = _layer_choices(arguments)
+        choices.update(changes)
+        self._add_layer(
+            layer["name"], source, transform=transform, workers=workers, resume=resume, replacing=True, **choices
+        )
+
+    def rebuild(
+        self,
+        resolution: Any = None,
+        *,
+        workers: int | None = None,
+        sources: dict[str, Any] | None = None,
+        transforms: dict[str, ValuesFunction] | None = None,
+    ) -> None:
+        """Rebuild the whole store from its recipes, optionally with a new base resolution.
+
+        Every layer is rebuilt onto the new base; a layer at the "base" resolution follows it, and one that chose
+        its own cells keeps them (they must still be a whole multiple or fraction of the base's). The new store is
+        written beside this one (``<path>.rebuild``) and swapped in when it is finished; a rebuild stopped part-way
+        resumes when it is run again.
+
+        Parameters
+        ----------
+        resolution : optional
+            A new base resolution (as in :meth:`create`); None keeps the recipe's.
+        workers : int, optional
+            As in :meth:`add_layer`.
+        sources : dict, optional
+            ``{key: source}`` for layers made from arrays (not paths or URLs), which aren't saved in the store.
+        transforms : dict, optional
+            ``{key: function}`` for layers made with a ``transform`` function, which isn't saved either.
+
+        Raises
+        ------
+        ValueError
+            Listing every layer whose source or transform must be given again, before anything is built; or the
+            errors of :meth:`create` and :meth:`add_layer`.
+        """
+        sources = sources or {}
+        transforms = transforms or {}
+        missing = []
+        for layer in self._description["layers"]:
+            arguments = layer["recipe"]["arguments"]
+            if sources.get(layer["key"], arguments["source"]) is None:
+                missing.append(f"{layer['key']!r} needs its array again (sources={{{layer['key']!r}: ...}})")
+            if arguments["transform"] and layer["key"] not in transforms:
+                missing.append(f"{layer['key']!r} needs its transform function again (transforms={{...}})")
+        if missing:
+            raise ValueError("these layers can't be rebuilt from their recipes: " + "; ".join(missing))
+        new_path = self._path.with_name(self._path.name + ".rebuild")
+        base = self._layer(BASE_KEY)
+        base_choices = _base_choices(base["recipe"]["arguments"])
+        if resolution is not None:
+            base_choices["resolution"] = _plain(resolution)
+        if _finished_base(new_path):
+            new_store = Store.open(new_path)
+            if _base_choices(new_store._layer(BASE_KEY)["recipe"]["arguments"]) != json.loads(json.dumps(base_choices)):
+                raise ValueError(f"an unfinished rebuild with other choices is at {new_path}; delete it to start over")
+        else:
+            new_store = Store.create(
+                new_path,
+                sources.get(BASE_KEY, base["recipe"]["arguments"]["source"]),
+                title=self._description["title"],
+                tiles_per_shard=self._description["tiles_per_shard"],
+                compression_level=self._description["compression_level"],
+                transform=transforms.get(BASE_KEY),
+                workers=workers,
+                **base_choices,
+            )
+        built = {layer["key"] for layer in new_store._description["layers"]}
+        for layer in self._description["layers"]:
+            if layer["key"] in built:
+                continue
+            arguments = layer["recipe"]["arguments"]
+            new_store._add_layer(
+                layer["name"],
+                sources.get(layer["key"], arguments["source"]),
+                transform=transforms.get(layer["key"]),
+                workers=workers,
+                resume=True,
+                replacing=False,
+                **_layer_choices(arguments),
+            )
+        ground = self._description["ground"]
+        new_store.set_ground(ground if ground in {layer["key"] for layer in new_store.layers} else None)
+        retired = self._path.with_name(self._path.name + ".old")
+        if retired.exists():
+            _check_deletable(retired)
+            shutil.rmtree(retired)
+        os.replace(self._path, retired)
+        os.replace(new_path, self._path)
+        shutil.rmtree(retired)
+        rebuilt = Store.open(self._path)
+        self._description = rebuilt._description
+        self._grid = rebuilt._grid
 
     # ------------------------------------------------------------------ changing and checking
     def set_ground(self, key: str | None) -> None:
@@ -789,6 +1016,8 @@ class Store:
                     continue
                 if unfinished.name == BASE_KEY:
                     advice = "rerun Store.create with the same arguments to finish it"
+                elif (self._path / REBUILD_FOLDER / unfinished.name).is_dir():
+                    advice = "rerun rebuild_layer to finish it (the layer as it was is still in place)"
                 else:
                     advice = "rerun add_layer (resume=True) to finish it"
                 problems.append(f"layer {unfinished.name!r} has an unfinished build: {advice}, or delete {unfinished}")
@@ -914,10 +1143,16 @@ class _LayerBuilder:
         recipe: dict[str, Any],
         workers: int | None,
         restart_hint: str,
+        folder: str | None = None,
     ) -> None:
-        """Gather what the build needs (see :meth:`Store.add_layer`)."""
+        """Gather what the build needs (see :meth:`Store.add_layer`).
+
+        ``folder`` is where the arrays are written, if not the layer's own folder (a rebuild writes beside it);
+        the description lists them under the layer's key.
+        """
         self.store = store
         self.key = key
+        self.folder = folder or key
         self.values = values
         self.prepare = prepare
         self.layer_grid = layer_grid
@@ -966,14 +1201,15 @@ class _LayerBuilder:
         # the consolidated metadata is a snapshot from before this layer's arrays existed: read the folder itself
         root = zarr.open_group(self.store.path, mode="a", zarr_format=3, use_consolidated=False)
         level_paths = [f"{self.key}/{number}" for number in range(len(shapes))]
+        array_paths = [f"{self.folder}/{number}" for number in range(len(shapes))]
         for number, shape in enumerate(shapes):
             cell = self.layer_grid.cell[0] * self.factors[number]
-            self._array(root, level_paths[number], shape, "int16", NO_DATA, number, cell, scale, offset)
+            self._array(root, array_paths[number], shape, "int16", NO_DATA, number, cell, scale, offset)
         precise_entry = None
         if self.precise_dtype is not None:
             precise_fill = _precise_fill(self.precise_dtype, self.nodata)
             cell = self.layer_grid.cell[0]
-            self._array(root, f"{self.key}/precise", shapes[0], self.precise_dtype, precise_fill, 0, cell, 1.0, 0.0)
+            self._array(root, f"{self.folder}/precise", shapes[0], self.precise_dtype, precise_fill, 0, cell, 1.0, 0.0)
             integer_nodata = np.issubdtype(self.precise_dtype, np.integer) and self.nodata is not None
             precise_entry = {
                 "path": f"{self.key}/precise",
@@ -983,12 +1219,12 @@ class _LayerBuilder:
                 "nodata": precise_fill if integer_nodata else None,
             }
         if self.explicit_levels:
-            self._write_level(root, 0, shapes[0], level_paths, shapes, scale, offset)
+            self._write_level(root, 0, shapes[0], array_paths, shapes, scale, offset)
             for number in range(1, len(shapes)):
-                self._write_explicit_level(root, number, level_paths[number], scale, offset)
+                self._write_explicit_level(root, number, array_paths[number], scale, offset)
         else:
             for number, shape in enumerate(shapes):
-                self._write_level(root, number, shape, level_paths, shapes, scale, offset)
+                self._write_level(root, number, shape, array_paths, shapes, scale, offset)
         shutil.rmtree(self.build_folder, ignore_errors=True)
         _remove_if_empty(self.store.path / BUILD_FOLDER)
         summary = stats(sample)
@@ -1034,12 +1270,12 @@ class _LayerBuilder:
                 raise ValueError(
                     f"an unfinished build of layer {self.key!r} used different settings; {self.restart_hint}"
                 )
-            for folder in (self.store.path / self.key, self.build_folder):
+            for folder in (self.store.path / self.folder, self.build_folder):
                 for leftover in folder.rglob("*.partial"):
                     leftover.unlink()
             return False
         shutil.rmtree(self.build_folder, ignore_errors=True)
-        shutil.rmtree(self.store.path / self.key, ignore_errors=True)
+        shutil.rmtree(self.store.path / self.folder, ignore_errors=True)
         self.build_folder.mkdir(parents=True)
         settings_file.write_text(json.dumps(settings), encoding="utf-8")
         return True
@@ -1197,7 +1433,7 @@ class _LayerBuilder:
     ) -> None:
         """Write one level shard by shard (piece by piece inside each), and the full-precision input of the next."""
         display = _get_array(root, level_paths[number])
-        precise = _get_array(root, f"{self.key}/precise") if self.precise_dtype is not None and number == 0 else None
+        precise = _get_array(root, f"{self.folder}/precise") if self.precise_dtype is not None and number == 0 else None
         has_next = number + 1 < len(shapes)
         if self.explicit_levels:
             # every explicit level is made from level 0's full-precision values, kept as they are
@@ -1225,7 +1461,7 @@ class _LayerBuilder:
             display[rows, cols] = pack(block, scale, offset)
             written = [self._shard_file(level_paths[number], rows, cols)]
             if precise is not None:
-                written.append(self._shard_file(f"{self.key}/precise", rows, cols))
+                written.append(self._shard_file(f"{self.folder}/precise", rows, cols))
             if next_values is not None and self.explicit_levels:
                 next_values[rows, cols] = block
                 chunk = self._temporary_chunk()
@@ -1355,6 +1591,41 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _layer_choices(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Turn a recipe's saved choices back into add_layer's keyword arguments."""
+    choices = {name: arguments[name] for name in LAYER_CHOICES}
+    if choices["classes"] is not None:
+        choices["classes"] = {value: (name, colour) for value, name, colour in choices["classes"]}
+    if choices["range"] is not None:
+        choices["range"] = (choices["range"][0], choices["range"][1])
+    return choices
+
+
+def _base_choices(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Turn the base's saved choices back into create's keyword arguments."""
+    choices = {name: arguments[name] for name in BASE_CHOICES}
+    if choices["bounds"] is not None:
+        choices["bounds"] = tuple(choices["bounds"])
+    return choices
+
+
+def _check_rebuildable(key: str, source: Any, had_transform: bool, transform: Any) -> None:
+    """Check a rebuild has what the recipe couldn't keep: the source of an array layer, and a transform function."""
+    if source is None:
+        raise ValueError(f"layer {key!r} was made from an array, which isn't saved; pass it again with source=")
+    if had_transform and transform is None:
+        raise ValueError(f"layer {key!r} used a transform function, which isn't saved; pass it again with transform=")
+
+
+def _finished_base(store_path: Path) -> bool:
+    """Whether a store exists at ``store_path`` with its base built (so a rebuild there can continue)."""
+    description_path = store_path / DESCRIPTION_FILE
+    if not description_path.is_file():
+        return False
+    layers = json.loads(description_path.read_text(encoding="utf-8")).get("layers", [])
+    return any(layer["key"] == BASE_KEY for layer in layers)
+
+
 def _expected_levels(layer_grid: Grid, levels: Any) -> list[tuple[float, list[int]]]:
     """List the (cell, shape) every level of a layer should have: the auto pyramid's, or the explicit list's."""
     rows, cols = layer_grid.shape
@@ -1445,16 +1716,6 @@ def _check_nodata(nodata: float | None, dtype: np.dtype[Any]) -> None:
         raise ValueError(
             f"nodata {nodata:g} can't occur in {dtype} values (they are whole numbers {limits.min} to {limits.max})"
         )
-
-
-def _check_base_grid(grid: Grid) -> None:
-    """Check that the base is projected, in metres, with square cells (PLAN D18)."""
-    if grid.is_geographic:
-        raise ValueError("the base must be projected, in metres; this grid is in degrees (choose e.g. Grid.utm_crs)")
-    if grid.metres_per_unit != 1.0:
-        raise ValueError(f"the base must be in metres; this CRS's unit is {grid.metres_per_unit:g} m")
-    if not math.isclose(grid.cell[0], grid.cell[1], rel_tol=1e-9):
-        raise ValueError(f"the base needs square cells, got {grid.cell}")
 
 
 def _check_inside(layer_grid: Grid, base_grid: Grid) -> None:
