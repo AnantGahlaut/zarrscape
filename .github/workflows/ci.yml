@@ -68,7 +68,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - uses: browser-actions/setup-chrome@v1
+      - uses: browser-actions/setup-chrome@v2
         id: chrome
       - run: python -m pip install -e ".[dev]"
       - name: syntax check of every viewer module
