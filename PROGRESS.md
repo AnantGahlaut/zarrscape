@@ -165,3 +165,47 @@ Review: a fresh reviewer found 4 bugs and 5 smaller items, all fixed:
 
 Try it:
 `.venv\Scripts\python -c "import zarrscape as zs; print(zs.Grid.utm_crs(-115.2, 44.3))"`
+
+## 2026-12-13 · WP3 store.py · ✅
+Built: `src/zarrscape/store.py` (exported as `zarrscape.Store`):
+- `Store.create` (base from `(array, Grid)`; files come in WP4), `Store.open`, `add_layer`, `set_ground`,
+  `remove_layer`, `read` (display tiles or `precise=True`), `validate`, `describe`;
+- Zarr v3 written by zarr-python: int16 levels with 256 x 256 tiles in 16,384-cell shards, gzip, crc32c index; a
+  full-precision copy of level 0 in the source's own type (PLAN D14);
+- `zarrscape.json` (A3), rewritten atomically with a new build number on every change, plus Zarr's consolidated
+  metadata;
+- the builder: a scan for the exact range, a 1 M-cell colour sample and the classes; worker threads that each own
+  whole shards and work in 4096 x 4096 pieces (about 0.7 GB each; the default worker count fits in half the
+  memory, PLAN D22); coarser levels from full-precision temporaries; resumable piece by piece.
+
+Tests: 216 passed in the whole suite (53 for the store), coverage 99.9 % on Windows (the one line left is the
+Linux / macOS memory query, run on CI). Among them:
+- test_a_tile_can_be_read_from_the_shard_bytes_alone_like_the_viewer_does;
+- test_a_build_killed_part_way_through_a_level_resumes_to_the_same_store (a real `os._exit` in a subprocess);
+- test_a_create_killed_part_way_finishes_when_run_again;
+- test_memory_stays_the_same_whatever_the_layer_size (tracemalloc: 9 x the cells, the same peak, under 15 MB);
+- test_pieces_inside_shards_give_exactly_the_same_store;
+- test_other_workers_stop_at_their_next_piece_after_a_failure;
+- test_layer_names_that_could_touch_other_files_are_refused;
+- test_a_resume_with_another_precise_choice_or_changed_values_is_refused;
+- test_phase_from_0_to_2_pi_is_wrapped_and_every_level_fits;
+- test_xarray_opens_a_layer_with_its_levels_decoded, test_plain_zarr_reads_every_level.
+
+Measured: one 16,384² int16 shard takes 40 s to gzip on this laptop as one write, 48 s as 16 piece writes; peak
+memory is about 40 bytes per cell of a piece (0.7 GB for 4096²).
+
+CI: https://github.com/AnantGahlaut/zarrscape/actions/runs/49222759603, green on every job.
+
+Review: a fresh reviewer found 13 problems and 8 nits; all fixed:
+- layer keys like `..` could delete files next to the store, and `Snow` overwrote `snow` on Windows;
+- a resume accepted a different precise choice or changed values;
+- memory per worker was about 8.5 GB (whole-shard blocks), times the CPU count;
+- phase data in 0 to 2 pi failed at level 1; non-whole categories were rounded silently;
+- an integer precise copy claimed nodata 0; NumPy numbers broke zarrscape.json;
+- a crashed `create` couldn't resume; a failure didn't stop the other workers;
+- a bad coarsen method was caught late; validate() missed a deleted precise copy;
+- four spec differences, recorded as QUESTIONS.md Q6 (dimension names per level, build numbers to the microsecond,
+  the xarray group, the explicit `levels` list moved to WP4).
+
+Try it:
+`.venv\Scripts\python -c "import numpy as np, zarrscape as zs; g = zs.Grid(32611, (10, 0, 6e5, 0, -10, 5e6), (300, 400)); print(zs.Store.create('try.zarr', base=(np.full((300, 400), 2e3), g), overwrite=True).describe())"`

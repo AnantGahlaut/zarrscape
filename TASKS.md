@@ -147,8 +147,8 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | 0 | Project setup + the quality gate (private GitHub repo, CI workflow, pre-commit, coverage, mypy) | – | ✅ 2026-12-13 |
 | 1 | kinds.py + pyramid.py | 0 | ✅ 2026-12-13 |
 | 2 | grid.py | 0 | ✅ 2026-12-13 |
-| 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | 🟨 2026-12-13 |
-| 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | ⬜ |
+| 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ✅ 2026-12-13 |
+| 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | 🟨 2026-12-13 |
 | 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | ⬜ |
 | **M1** | **check-in: a DEM in degrees + a 30 m layer → a valid store; a 20 GB store builds with small memory** | 4, 5 | |
 | 6 | server.py + view.py: local server with ranges, app window / tab / Jupyter | 3 | ⬜ |
