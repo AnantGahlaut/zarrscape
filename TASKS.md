@@ -161,8 +161,8 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | 1 | kinds.py + pyramid.py | 0 | ✅ 2026-12-13 |
 | 2 | grid.py | 0 | ✅ 2026-12-13 |
 | 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ✅ 2026-12-13 |
-| 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | 🟨 2026-12-13 |
-| 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | ⬜ |
+| 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | ✅ 2026-12-14 |
+| 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | 🟨 2026-12-14 |
 | **M1** | **check-in: a DEM in degrees + a 30 m layer → a valid store; a 20 GB store builds with small memory** | 4, 5 | |
 | 6 | server.py + view.py: local server with ranges, app window / tab / Jupyter | 3 | ⬜ |
 | 7 | viewer engine: per-tile detail, tile cache, precision, sharded reader | 5, 6 | ⬜ |
@@ -299,8 +299,15 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   1,000 km x 1,000 km scene at 1 cm (19+ levels). It produces procedural terrain and colours from tile coordinates,
   in the exact store format (zarrscape.json + sharding indexes + gzip tiles answered through range requests).
   Nothing is stored on disk. It's used by WP7's checks.
+- `zarrscape.examples.banner_summit(path)` (PLAN D27, D28):
+  - downloads a small public bundle once (a GitHub Release asset; SHA-256 checked; cached in the user's cache
+    folder): 3 m terrain, the March 2021 LiDAR snow depth, cropped Landsat 8 and NAIP;
+  - reads Sentinel-2 (the clearest scene near the LiDAR date) straight from the public cloud archive by URL;
+  - builds terrain, snow depth (levels 3 / 6 / 15 / 30 / 60 / 99 m), NDSI and near-infrared layers;
+  - the bundle (files, size, sources and citations) is shown to Anant before anything is uploaded.
 - **Done when:** the synthetic store validates; the giant server answers zarrscape.json and random tiles at levels
-  0, 10 and 19 in under 50 ms each; both are covered by tests.
+  0, 10 and 19 in under 50 ms each; banner_summit builds from a local copy of the bundle (tests never need the
+  network; one network test is marked slow); all are covered by tests.
 
 ### WP6. server.py + view.py
 - `serve(path, port=None) -> url`: a threaded local HTTP server for one store plus the packaged viewer. It

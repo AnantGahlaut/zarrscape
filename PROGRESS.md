@@ -209,3 +209,52 @@ Review: a fresh reviewer found 13 problems and 8 nits; all fixed:
 
 Try it:
 `.venv\Scripts\python -c "import numpy as np, zarrscape as zs; g = zs.Grid(32611, (10, 0, 6e5, 0, -10, 5e6), (300, 400)); print(zs.Store.create('try.zarr', base=(np.full((300, 400), 2e3), g), overwrite=True).describe())"`
+
+## 2026-12-14 · WP4 readers.py · ✅
+Built: `src/zarrscape/readers.py`, and `Store.create` / `add_layer` taking any source (PLAN D17-D25):
+- `open_raster`: any file or URL GDAL opens, a Zarr array (path or `zarr.Array`), a 2D xarray DataArray with a CRS
+  (rioxarray's `spatial_ref` or CF `grid_mapping`; coordinates before a stale GeoTransform), or `(array, Grid)`;
+  nothing is read until a block is needed; south-up and east-to-west sources are turned north-up;
+- `MappedRaster`: any block of a target grid on demand. An exact copy when the cells line up; otherwise GDAL
+  reprojection with one resampling scale (XSCALE / YSCALE) for the whole layer, so blocks join with no seams, and in
+  parts of about 16 M source cells when going much coarser (1 m onto 10 m stays small);
+- the base grid: `crs="auto"` = the file's own if in metres, else local UTM (degrees and feet); "native" cells after a
+  reprojection rounded down to 1 / 2 / 2.5 / 5 x 10^n with snapped corners; `bounds` with `bounds_crs`;
+- layer grids at "base", "native", metres, "2x" or "1/2", always from the base's corner; resampling "auto" by kind
+  (bilinear / average, nearest / mode, phase by its circular mean);
+- heights in feet to metres from the unit tag (many spellings) or the vertical CRS; an unknown unit, or none on a map
+  in feet, is an error;
+- categorical colour tables and `.aux.xml` category names become classes;
+- explicit pyramid `levels` (e.g. 3 / 6 / 15 / 30 / 60 / 99 m), each from level 0's full-precision values;
+- `rebuild_layer` and `rebuild` rerun saved recipes; the new version is built beside the old one and swapped in;
+  the old one is deleted only once the new one is in place (D24).
+
+Tests: 283 passed in the whole suite (+1 slow), coverage 99 %. Among them:
+- test_a_dem_in_degrees_becomes_local_utm_with_nice_snapped_cells (1 arc-second -> 25 m, corners on whole cells);
+- test_a_30_m_layer_onto_a_10_m_base_is_bilinear, test_a_10_m_layer_onto_a_30_m_base_is_the_average (exact);
+- test_block_by_block_matches_one_piece_and_any_worker_count (6 methods; to 1e-9, and bit-identical for 1 or 4
+  workers);
+- test_a_float64_zarr_array_and_dataarray_keep_their_values_exactly;
+- test_a_categorical_file_brings_its_colours_and_names, test_heights_in_feet_become_metres;
+- test_a_build_from_a_file_killed_part_way_resumes_to_the_same_store_and_a_changed_file_is_refused;
+- test_a_file_at_a_url_is_read_with_range_requests;
+- test_a_failed_swap_puts_the_old_store_back_and_a_rerun_finishes.
+
+Measured (the slow test, `pytest -m slow`): a 20.3 GB raster (73,728 x 73,728 float32, a VRT mosaic) builds in
+**14.0 min with 2 workers at a peak of 1.71 GB** of memory; the store is 1.7 GB. Each worker adds about 0.7 GB.
+
+CI: https://github.com/AnantGahlaut/zarrscape/actions/runs/49381088391, green on every job (that run holds all of WP4
+and the first WP5 commits; GitHub was short of macOS machines today, so two macOS jobs needed a rerun).
+
+Review: a fresh reviewer found 14 problems and 8 nits; all fixed, among them:
+- going much coarser read the whole source window (about 20 GB per worker for 1 m onto 10 m);
+- a crashed rebuild, then remove_layer and add_layer, could leave silent holes;
+- a rebuild could delete the only copy of a store if its swap failed (D24 now);
+- NaN nodata wrote invalid JSON; a relative path was resolved against the wrong folder on rebuild;
+- a user's float nodata didn't match float32 cells; CRS objects broke the recipe after the build;
+- resume didn't notice changed values with the same range (now a fingerprint per piece);
+- explicit levels weren't memory-bounded at big factors; rebuild with explicit levels failed late;
+- float32 coordinates were refused; unknown height tags were taken as metres (D25 now); gauss was offered.
+
+Try it:
+`.venv\Scripts\python -c "import zarrscape as zs; s = zs.Store.create('dem.zarr', 'my_dem_in_degrees.tif', overwrite=True); print(s.describe())"`
