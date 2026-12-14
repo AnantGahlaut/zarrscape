@@ -314,6 +314,9 @@ This replaces the mixed way of working agreed earlier the same day.
 | D23 | Crop bounds | `bounds_crs="store"` (default), `"lonlat"` or any EPSG / WKT; never guessed from the numbers (Anant, 2026-12-13) |
 | D24 | After a rebuild | the old store or layer is deleted only once the new one is fully built and in place; nothing else is ever deleted (Anant, 2026-12-14) |
 | D25 | A height unit zarrscape doesn't recognise | an error asking for `vertical_units`; only a file that states no unit at all is taken as metres (D21) (Anant, 2026-12-14) |
+| D26 | Examples | `zs.examples.synthetic()` (a 4 km fake site, seeded) and `zs.examples.giant_scene_server()` (1,000 km at 1 cm, tiles made on request, gzip level 0 so shard indexes are arithmetic); the synthetic site sits at real UTM 11N coordinates in Idaho, with precise copies for the terrain and the March snow only (Anant, 2026-12-14) |
+| D27 | Banner Summit example | `zs.examples.banner_summit()`: 3 m terrain, the March 2021 LiDAR snow depth (levels 3 / 6 / 15 / 30 / 60 / 99 m), cropped Landsat 8 and NAIP in a small bundle attached to a GitHub Release (public data, cited; Anant approves the bundle before upload), downloaded once and cached; Sentinel-2 read straight from the public cloud archive by URL (Anant, 2026-12-14) |
+| D28 | Satellite images in v0 | single-band layers (snow index NDSI, near-infrared); true colour comes with the RGB kind in 0.2 (D12) (Anant, 2026-12-14) |
 
 **Still to decide (before Dec 27):**
 
