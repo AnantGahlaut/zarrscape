@@ -116,7 +116,8 @@ class Store:
 - `difference` (mean, bilinear, average, diverging centred on 0, None, auto);
 - `coherence` (mean, bilinear, average, greys 0–1, None, 0.0001);
 - `fraction` (mean, bilinear, average, greens 0–1, None, 0.0001);
-- `phase` (phase-mean, bilinear, average, cyclic, rad, 0.0001);
+- `phase` (phase-mean, nearest, phase-mean, cyclic, rad, 0.0001): wrapped phase must never be interpolated across
+  the ±π jump; going coarser uses the circular mean;
 - `categorical` (mode, nearest, mode, classes, None, 1).
 
 `kind_info(kind)` raises `ValueError` for an unknown kind, naming the valid kinds (PLAN D15).
@@ -136,7 +137,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | WP | What | Depends on | Status |
 | --- | --- | --- | --- |
 | 0 | Project setup + the quality gate (private GitHub repo, CI workflow, pre-commit, coverage, mypy) | – | ✅ 2026-12-13 |
-| 1 | kinds.py + pyramid.py | 0 | ⬜ |
+| 1 | kinds.py + pyramid.py | 0 | 🟨 2026-12-13 |
 | 2 | grid.py | 0 | ⬜ |
 | 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ⬜ |
 | 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | ⬜ |

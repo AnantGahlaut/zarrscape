@@ -1,0 +1,141 @@
+import math
+import warnings
+
+import numpy as np
+import pytest
+
+from zarrscape.kinds import KINDS, USABLE_CODES, kind_info, nice_step, pick_scale
+from zarrscape.pyramid import COARSEN_METHODS, MIN_STORED, pack, unpack
+
+APPROVED_TABLE = {
+    # kind: (coarsen, mapping going finer, mapping going coarser, colours, default step)
+    "terrain": ("mean", "bilinear", "average", "terrain", 0.1),
+    "continuous": ("mean", "bilinear", "average", "viridis", None),
+    "difference": ("mean", "bilinear", "average", "diverging", None),
+    "coherence": ("mean", "bilinear", "average", "greys", 0.0001),
+    "fraction": ("mean", "bilinear", "average", "greens", 0.0001),
+    "phase": ("phase-mean", "nearest", "phase-mean", "cyclic", 0.0001),
+    "categorical": ("mode", "nearest", "mode", "categorical", 1.0),
+}
+
+
+def test_the_kinds_table_matches_the_approved_defaults():
+    assert set(KINDS) == set(APPROVED_TABLE)
+    for kind, (coarsen_method, finer, coarser, colormap, step) in APPROVED_TABLE.items():
+        info = kind_info(kind)
+        assert (info.coarsen, info.resampling_finer, info.resampling_coarser, info.colormap, info.step) == (
+            coarsen_method,
+            finer,
+            coarser,
+            colormap,
+            step,
+        )
+        assert info.coarsen in COARSEN_METHODS
+
+
+def test_fixed_colour_ranges():
+    assert kind_info("coherence").value_range == (0.0, 1.0)
+    assert kind_info("phase").value_range == (-math.pi, math.pi)
+    assert kind_info("terrain").value_range is None
+
+
+def test_an_unknown_kind_is_an_error_naming_the_valid_kinds():
+    with pytest.raises(ValueError, match="unknown kind 'snowdepth'; choose one of: terrain, continuous"):
+        kind_info("snowdepth")
+
+
+@pytest.mark.parametrize(
+    ("smallest", "expected"),
+    [(0.1428, 0.2), (7.4e-05, 0.0001), (0.1, 0.1), (0.3, 0.5), (0.21, 0.25), (6.0, 10.0), (12.0, 20.0)],
+)
+def test_nice_step_rounds_up_to_1_2_2_5_or_5_times_a_power_of_ten(smallest, expected):
+    assert nice_step(smallest) == pytest.approx(expected)
+
+
+def test_nice_step_needs_a_positive_number():
+    with pytest.raises(ValueError, match="positive"):
+        nice_step(0.0)
+
+
+def test_terrain_uses_its_default_step_when_it_fits():
+    scale, offset = pick_scale([1616.2, 2833.3], "terrain")
+    assert scale == 0.1
+    assert offset == pytest.approx(2224.75)
+
+
+def test_a_default_step_that_cannot_fit_auto_fits_with_a_warning():
+    global_relief = [-430.0, 8849.0]
+    with pytest.warns(UserWarning, match="default step 0.1 can't hold a range of 9279"):
+        scale, _ = pick_scale(global_relief, "terrain")
+    assert scale == 0.2
+    codes = pack(global_relief, scale, offset=(global_relief[0] + global_relief[1]) / 2)
+    assert codes.min() >= MIN_STORED
+
+
+def test_auto_without_a_default_picks_the_finest_round_step_that_fits():
+    scale, offset = pick_scale([0.0, 4.8], "continuous")
+    assert scale == 0.0001
+    assert offset == pytest.approx(2.4)
+    assert 4.8 / scale <= USABLE_CODES
+
+
+def test_a_step_the_user_chose_is_used_exactly():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        scale, _ = pick_scale([0.0, 100.0], "continuous", precision=0.01)
+    assert scale == 0.01
+
+
+def test_a_step_the_user_chose_that_cannot_fit_is_an_error():
+    with pytest.raises(ValueError, match="Choose a step of at least 0.2"):
+        pick_scale([-430.0, 8849.0], "terrain", precision=0.1)
+
+
+def test_precision_must_be_auto_or_a_positive_number():
+    with pytest.raises(ValueError, match="positive number"):
+        pick_scale([1.0, 2.0], "continuous", precision=0)
+    with pytest.raises(ValueError, match="positive number"):
+        pick_scale([1.0, 2.0], "continuous", precision="fine")
+
+
+def test_no_data_at_all_still_gives_a_valid_scale():
+    assert pick_scale([float("nan")], "terrain") == (0.1, 0.0)
+    assert pick_scale([float("nan")], "continuous") == (1.0, 0.0)
+    assert pick_scale([float("nan")], "continuous", precision=0.5) == (0.5, 0.0)
+
+
+def test_a_constant_layer_gets_a_valid_scale():
+    scale, offset = pick_scale([7.0, 7.0], "continuous")
+    assert scale == 1.0
+    assert unpack(pack([7.0], scale, offset), scale, offset).tolist() == [7.0]
+
+
+def test_scale_and_offset_round_trip_real_data_within_half_a_step():
+    random = np.random.default_rng(seed=3)
+    depths = random.uniform(0.0, 4.8, size=10_000)
+    scale, offset = pick_scale(depths, "continuous")
+    restored = unpack(pack(depths, scale, offset), scale, offset)
+    assert np.max(np.abs(restored - depths)) <= scale / 2 + 1e-12
+
+
+def test_categorical_codes_are_stored_exactly():
+    classes = np.array([11.0, 41.0, 42.0, 95.0])
+    scale, offset = pick_scale(classes, "categorical")
+    assert (scale, offset) == (1.0, 0.0)
+    assert unpack(pack(classes, scale, offset), scale, offset).tolist() == classes.tolist()
+
+
+def test_large_categorical_codes_are_shifted_to_fit_and_still_exact():
+    classes = np.array([60_000.0, 60_007.0])
+    scale, offset = pick_scale(classes, "categorical")
+    assert scale == 1.0
+    assert unpack(pack(classes, scale, offset), scale, offset).tolist() == classes.tolist()
+
+
+def test_categorical_layers_refuse_fractions_too_many_codes_and_other_steps():
+    with pytest.raises(ValueError, match="whole-number"):
+        pick_scale([1.0, 2.5], "categorical")
+    with pytest.raises(ValueError, match="distinct codes"):
+        pick_scale([0.0, 70_000.0], "categorical")
+    with pytest.raises(ValueError, match="stored exactly"):
+        pick_scale([1.0, 2.0], "categorical", precision=2)
