@@ -4,7 +4,9 @@ repos:
     rev: v0.17.7
     hooks:
       - id: ruff-check
+        types_or: [python, pyi]
       - id: ruff-format
+        types_or: [python, pyi]
   - repo: local
     hooks:
       - id: pytest-fast

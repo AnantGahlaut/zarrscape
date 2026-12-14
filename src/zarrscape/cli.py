@@ -15,7 +15,7 @@ def build_parser() -> argparse.ArgumentParser:
     Returns
     -------
     argparse.ArgumentParser
-        The parser, with ``--version`` and one sub-command per built part.
+        The parser, with ``--version`` (sub-commands are added as their parts are built).
 
     Examples
     --------
@@ -32,7 +32,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"zarrscape {__version__}",
     )
-    parser.add_subparsers(dest="command", title="commands")
     return parser
 
 

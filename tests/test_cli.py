@@ -1,3 +1,5 @@
+import argparse
+
 import pytest
 
 import zarrscape
@@ -17,20 +19,20 @@ def test_no_command_prints_the_usage_and_returns_zero(capsys):
     assert capsys.readouterr().out.startswith("usage: zarrscape")
 
 
-def test_unknown_command_is_an_error_with_exit_code_2(capsys):
+def test_an_unknown_argument_is_an_error_with_exit_code_2(capsys):
     with pytest.raises(SystemExit) as exit_info:
         main(["no-such-command"])
     assert exit_info.value.code == 2
-    assert "invalid choice" in capsys.readouterr().err
+    assert "unrecognized arguments: no-such-command" in capsys.readouterr().err
 
 
 def test_parser_is_named_zarrscape():
     assert build_parser().prog == "zarrscape"
 
 
-def test_a_command_runs_its_function_and_returns_its_exit_code():
-    parser = build_parser()
-    commands = next(action for action in parser._actions if action.dest == "command")
+def test_run_calls_the_chosen_command_and_returns_its_exit_code():
+    parser = argparse.ArgumentParser(prog="zarrscape")
+    commands = parser.add_subparsers(dest="command")
     echo = commands.add_parser("echo")
     echo.add_argument("word")
     echo.set_defaults(run=lambda arguments: 3 if arguments.word == "three" else 0)

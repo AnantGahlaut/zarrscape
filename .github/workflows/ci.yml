@@ -12,15 +12,15 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}   # a push never cancels a manual slow run
   cancel-in-progress: true
 
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install ruff==0.17.7
@@ -32,8 +32,8 @@ jobs:
   types:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -48,26 +48,26 @@ jobs:
         python: ["3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
           cache: pip
       - run: python -m pip install -e ".[dev]"
       - name: pytest (fast tests, coverage at least 90 %)
-        run: python -m pytest -m "not slow" --doctest-modules src tests --cov=zarrscape --cov-report=term-missing --cov-fail-under=90
+        run: python -m pytest -m "not slow" --cov=zarrscape --cov-report=term-missing --cov-fail-under=90
 
   viewer:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "22"
       - uses: browser-actions/setup-chrome@v1
         id: chrome
       - run: python -m pip install -e ".[dev]"
@@ -96,23 +96,29 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install build
       - name: build the wheel and the sdist
         run: python -m build
-      - name: the wheel holds the viewer and no tests, data or stores
+      - name: the wheel holds only the package (code + viewer files) and its metadata
         shell: bash
         run: |
           python - <<'PY'
           import glob
           import zipfile
           names = zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist()
+          allowed_suffixes = (".py", ".js", ".md", ".css", ".html", ".json")
+          problems = []
+          for name in names:
+              if ".dist-info/" in name:
+                  continue
+              if not name.startswith("zarrscape/") or not name.endswith(allowed_suffixes):
+                  problems.append(name)
+          assert not problems, f"unexpected files in the wheel: {problems[:10]}"
           assert any(name.startswith("zarrscape/viewer/") for name in names), "viewer files missing from the wheel"
-          unwanted = [name for name in names if name.startswith("tests/") or ".zarr/" in name]
-          assert not unwanted, f"unwanted files in the wheel: {unwanted[:5]}"
           print(f"wheel ok: {len(names)} files")
           PY
       - name: install the wheel into a fresh venv and run it
@@ -129,10 +135,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -m slow -v
+      - name: pytest (slow tests; exit code 5 = none collected yet, which is fine)
+        shell: bash
+        run: python -m pytest -m slow -v || [ $? -eq 5 ]

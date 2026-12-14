@@ -28,15 +28,15 @@ Banner Summit store becomes the first real example and the regression test.
 ```python
 import zarrscape as zs
 
-grid = zs.Grid.from_raster("dem.tif")  # or zs.Grid(crs, transform, shape)
+grid = zs.Grid.from_raster("dem.tif")                    # or zs.Grid(crs, transform, shape)
 store = zs.Store.create("site.zarr", grid, title="My site")
 store.add_layer("elevation", "dem.tif", kind="terrain")
-store.add_layer("snow_depth", depth, kind="snow_depth", date="2021-03-15")  # a NumPy array on the grid
+store.add_layer("snow_depth", depth, kind="snow_depth", date="2021-03-15")   # a NumPy array on the grid
 store.add_layer("error", model - depth, kind="difference", label="Model minus LiDAR")
 store.set_ground("elevation")
 
-zs.view(store)  # an app window (Chrome / Edge app mode), else a browser tab
-zs.publish(store, "site_web/")  # viewer + store as plain files, ready for GitHub Pages / S3
+zs.view(store)                     # an app window (Chrome / Edge app mode), else a browser tab
+zs.publish(store, "site_web/")     # viewer + store as plain files, ready for GitHub Pages / S3
 ```
 
 Command line (thin, no logic of its own):
@@ -57,48 +57,38 @@ above still works.
 ```python
 store = zs.Store.create(
     "site.zarr",
-    base="dem.tif",  # any file GDAL reads (GeoTIFF, COG, NetCDF, .img, .asc, JPEG2000, VRT, ...), a URL,
-    # or (array, grid)
-    base_kind="terrain",  # terrain = the 3D ground; any other kind = a flat map (add a ground later if wanted)
-    crs="auto",  # "auto" (local UTM if the file is in degrees, else the file's own), "native", or any EPSG / WKT
-    resolution="native",  # "native", metres (e.g. 10), or relative to native ("2x" coarser, "1/2" finer)
-    bounds=None,  # crop, in the store CRS or as lon / lat
-    resampling="auto",  # how the base goes onto its new grid when crs / resolution change (section 1c)
-    band=1,
-    nodata="file",
-    units="file",
-    vertical_units="file",  # or "m" / "ft"; feet become metres for the 3D shape
-    scale=1.0,
-    offset=0.0,  # value = file value x scale + offset
+    base="dem.tif",            # any file GDAL reads (GeoTIFF, COG, NetCDF, .img, .asc, JPEG2000, VRT, ...), a URL,
+                               # or (array, grid)
+    base_kind="terrain",       # terrain = the 3D ground; any other kind = a flat map (add a ground later if wanted)
+    crs="auto",                # "auto" (local UTM if the file is in degrees, else the file's own), "native", or any EPSG / WKT
+    resolution="native",       # "native", metres (e.g. 10), or relative to native ("2x" coarser, "1/2" finer)
+    bounds=None,               # crop, in the store CRS or as lon / lat
+    resampling="auto",         # how the base goes onto its new grid when crs / resolution change (section 1c)
+    band=1, nodata="file", units="file", vertical_units="file",   # or "m" / "ft"; feet become metres for the 3D shape
+    scale=1.0, offset=0.0,     # value = file value x scale + offset
 )
 
 store.add_layer(
-    "landcover",
-    "nlcd.tif",
-    kind="categorical",  # continuous (default) / terrain / difference / coherence / phase / fraction /
-    # categorical / rgb
-    resolution="base",  # "base" (default), "native" (the base multiple closest to the file's own), metres,
-    # or "2x" / "1/4" of the base
-    resampling="mode",  # how the file is mapped onto the base grid (section 1c); default from the kind
-    coarsen="mode",  # how the coarser pyramid levels are made: mean / median / min / max / mode / nearest /
-    # phase-mean
-    levels="auto",  # or an explicit list of cell sizes, e.g. [3, 6, 15, 30, 60, 99] (as the AGU LiDAR)
-    classes=None,  # categorical: {value: (name, colour)}; default from the file's colour table
-    colormap=None,
-    range=None,  # continuous: colours and colour range; default from the kind and the 2-98 % values
-    date=None,  # time series: the same name with different dates = one layer with a date slider
-    band=1,
-    nodata="file",
-    units="file",
-    scale=1.0,
-    offset=0.0,
-    transform=None,  # any Python function applied to the values first, e.g. lambda a: a * 0.3048
+    "landcover", "nlcd.tif",
+    kind="categorical",        # continuous (default) / terrain / difference / coherence / phase / fraction /
+                               # categorical / rgb
+    resolution="base",         # "base" (default), "native" (the base multiple closest to the file's own), metres,
+                               # or "2x" / "1/4" of the base
+    resampling="mode",         # how the file is mapped onto the base grid (section 1c); default from the kind
+    coarsen="mode",            # how the coarser pyramid levels are made: mean / median / min / max / mode / nearest /
+                               # phase-mean
+    levels="auto",             # or an explicit list of cell sizes, e.g. [3, 6, 15, 30, 60, 99] (as the AGU LiDAR)
+    classes=None,              # categorical: {value: (name, colour)}; default from the file's colour table
+    colormap=None, range=None, # continuous: colours and colour range; default from the kind and the 2-98 % values
+    date=None,                 # time series: the same name with different dates = one layer with a date slider
+    band=1, nodata="file", units="file", scale=1.0, offset=0.0,
+    transform=None,            # any Python function applied to the values first, e.g. lambda a: a * 0.3048
 )
 
-store.set_ground("dem")  # which terrain layer is the 3D ground (default: the base, if terrain)
-store.rebuild(resolution=10)  # every layer remembers its recipe (source + choices): rebuild them all
-store.rebuild_layer("landcover", resampling="nearest")  # or one, with a different choice
-store.describe()  # table: layers, kinds, recipes, resolutions, sizes
+store.set_ground("dem")                    # which terrain layer is the 3D ground (default: the base, if terrain)
+store.rebuild(resolution=10)               # every layer remembers its recipe (source + choices): rebuild them all
+store.rebuild_layer("landcover", resampling="nearest")    # or one, with a different choice
+store.describe()                           # table: layers, kinds, recipes, resolutions, sizes
 ```
 
 **Rules that keep it simple underneath:**
