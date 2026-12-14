@@ -131,6 +131,11 @@ def open_file(source: str | Path, *, band: int = 1) -> Raster:
     ------
     ValueError
         As in :func:`open_raster`.
+
+    Examples
+    --------
+    >>> dem = open_file("https://example.com/dem.tif")  # doctest: +SKIP
+    >>> dem.crs, dem.shape  # doctest: +SKIP
     """
     path = Path(source)
     if path.is_dir() and ((path / "zarr.json").is_file() or (path / ".zarray").is_file()):
@@ -140,7 +145,9 @@ def open_file(source: str | Path, *, band: int = 1) -> Raster:
 
 def _gdal_raster(path: str, band: int) -> Raster:
     """Open one band of anything GDAL reads (each worker thread gets its own handle: GDAL handles aren't shared)."""
-    with rasterio.open(path) as dataset:
+    # for a URL, GDAL would otherwise list the remote folder looking for side files: slow, and not needed
+    environment = {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"} if "://" in path else {}
+    with rasterio.Env(**environment), rasterio.open(path) as dataset:
         if not 1 <= band <= dataset.count:
             raise ValueError(f"{path} has bands 1 to {dataset.count}, not {band}")
         if dataset.crs is None:
@@ -162,7 +169,8 @@ def _gdal_raster(path: str, band: int) -> Raster:
     def read(row_start: int, row_stop: int, col_start: int, col_stop: int) -> NDArray[Any]:
         dataset = getattr(local, "dataset", None)
         if dataset is None:
-            dataset = rasterio.open(path)
+            with rasterio.Env(**environment):
+                dataset = rasterio.open(path)
             local.dataset = dataset
             with lock:
                 handles.append(dataset)

@@ -360,6 +360,12 @@ class Store:
         return self._grid
 
     @property
+    def title(self) -> str | None:
+        """The store's title (shown by the viewer)."""
+        title: str | None = self._description["title"]
+        return title
+
+    @property
     def ground(self) -> str | None:
         """The key of the layer the viewer drapes everything on (None = a flat map)."""
         ground: str | None = self._description["ground"]

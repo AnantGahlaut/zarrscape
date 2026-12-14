@@ -1,6 +1,7 @@
 import gzip
 import json
 import math
+import os
 import time
 import urllib.error
 import urllib.request
@@ -25,7 +26,8 @@ def site(tmp_path_factory):
 
 def test_the_synthetic_site_builds_quickly_small_and_valid(site):
     store, seconds = site
-    assert seconds < 30
+    # the 30 s target is for CI's machines; a laptop on battery runs about twice as slow
+    assert seconds < (30 if os.environ.get("CI") else 90)
     size = sum(file.stat().st_size for file in store.path.rglob("*") if file.is_file())
     assert size < 50e6
     assert store.validate() == []
@@ -37,7 +39,7 @@ def test_the_synthetic_site_builds_quickly_small_and_valid(site):
     kinds = {layer["key"]: layer["kind"] for layer in store.layers}
     assert kinds["model_error"] == "difference" and kinds["landcover"] == "categorical"
     precise = {layer["key"] for layer in store.layers if layer["precise"] is not None}
-    assert precise == {"base", "snow@2021-03-15", "landcover"}
+    assert precise == {"base", "snow@2021-03-15"}  # PLAN D26
 
 
 def test_snow_is_deeper_higher_up_on_north_slopes_and_grows_through_the_season(site):
@@ -61,7 +63,7 @@ def test_the_model_error_is_model_minus_observed_and_the_lake_has_no_snow(site):
     march = store.read("snow@2021-03-15", precise=True)
     difference = store.read("model") - march
     assert np.nanmax(np.abs(store.read("model_error") - difference)) <= 0.011
-    lake = store.read("landcover", precise=True) == 1
+    lake = store.read("landcover") == 1
     assert lake.sum() > 10_000
     assert np.isnan(march[lake]).all()
     error_layer = next(layer for layer in store.layers if layer["key"] == "model_error")
@@ -74,7 +76,7 @@ def test_land_cover_has_its_five_named_classes(site):
     assert [(found["value"], found["name"], found["color"]) for found in layer["classes"]] == [
         (float(value), name, colour) for value, (name, colour) in LAND_COVER.items()
     ]
-    codes = store.read("landcover", precise=True)
+    codes = store.read("landcover").astype("uint8")  # categories are stored exactly
     shares = np.bincount(codes.ravel(), minlength=6)[1:] / codes.size
     assert (shares > 0.005).all()  # every class shows up
 
@@ -82,8 +84,9 @@ def test_land_cover_has_its_five_named_classes(site):
 def test_the_synthetic_site_is_the_same_every_time(site, tmp_path):
     store, _ = site
     again = synthetic(tmp_path / "again.zarr", workers=2)
-    for key in ("base", "snow@2021-03-15", "landcover"):
+    for key in ("base", "snow@2021-03-15"):
         assert np.array_equal(again.read(key, precise=True), store.read(key, precise=True), equal_nan=True)
+    assert np.array_equal(again.read("landcover"), store.read("landcover"))
     assert np.array_equal(again.read("model_error", 1), store.read("model_error", 1), equal_nan=True)
     with pytest.raises(ValueError, match="already exists"):
         synthetic(tmp_path / "again.zarr")
@@ -161,7 +164,7 @@ def test_plain_zarr_reads_a_shard_downloaded_from_the_giant_scene(giant, tmp_pat
     assert level.shape == (1526, 1526)
     expected = np.block([[giant.tile("base", 16, row, col) for col in range(6)] for row in range(6)])[:1526, :1526]
     assert np.array_equal(level[:, :], expected)
-    assert level.attrs["scale_factor"] == 0.1
+    assert level.attrs["scale_factor"] == 0.02
 
 
 def test_the_pattern_layer_shows_each_tiles_level_and_edges(giant):
@@ -171,10 +174,21 @@ def test_the_pattern_layer_shows_each_tiles_level_and_edges(giant):
     assert unpack(giant.tile("pattern", 7, 3, 5), 0.01, 0.0)[100, 100] == pytest.approx(7.0)
 
 
-def test_terrain_has_detail_at_every_level(giant):
+def test_terrain_has_detail_at_every_level_and_children_look_like_their_parent(giant):
+    random = np.random.default_rng(3)
     for level in range(20):
-        tile = giant.tile("base", level, 0, 0)
-        assert np.ptp(tile[tile != -32768]) > 0, level
+        rows, cols = giant.shapes[level]
+        for _ in range(3):
+            tile_row = int(random.integers(0, math.ceil(rows / 256)))
+            tile_col = int(random.integers(0, math.ceil(cols / 256)))
+            tile = giant.tile("base", level, tile_row, tile_col)
+            assert len(np.unique(tile[tile != -32768])) > 10, (level, tile_row, tile_col)
+    # a level-10 tile and the 2 x 2 tiles of level 9 beneath it: their mean heights agree closely
+    parent = unpack(giant.tile("base", 10, 40, 40), 0.02, 2000.0)
+    children = np.block(
+        [[unpack(giant.tile("base", 9, 80 + row, 80 + col), 0.02, 2000.0) for col in (0, 1)] for row in (0, 1)]
+    )
+    assert abs(np.mean(parent) - np.mean(children)) < 0.05 * np.std(children) + 0.1
 
 
 def test_the_giant_scene_answers_like_cloud_storage(giant):
@@ -188,10 +202,32 @@ def test_the_giant_scene_answers_like_cloud_storage(giant):
     )
     status, _, body = fetch(shard_url, "bytes=100-199")
     assert status == 206 and len(body) == 100
-    for bad in ("bytes=abc", f"bytes={length}-", "bytes=-", "bytes=9-3"):
-        assert fetch(shard_url, bad)[0] == 416, bad
+    for unmet in (f"bytes={length}-", "bytes=-0"):
+        status, headers, _ = fetch(shard_url, unmet)
+        assert status == 416 and headers["Content-Range"] == f"bytes */{length}", unmet
+    # a header that isn't one plain byte range is ignored: the whole file, as HTTP allows and S3 does
+    for ignored in ("bytes=abc", "bytes=-", "bytes=9-3", "Bytes=0-9", "bytes=0-1,5-6"):
+        status, _, body = fetch(shard_url, ignored)
+        assert status == 200 and len(body) == length, ignored
     for missing in ("/base/19/c/1/0", "/base/20/c/0/0", "/rivers/0/c/0/0", "/base/x/c/0/0", "/nothing.json"):
         assert fetch(giant.url + missing)[0] == 404, missing
     status, headers, _ = fetch(shard_url, method="OPTIONS")
     assert status == 204 and "Range" in headers["Access-Control-Allow-Headers"]
     assert giant.shard_bytes("base", 19, 5, 5, 0, 10) == b""
+    # a whole shard is sent tile by tile (never held in memory at once); here a level-16 shard of 36 tiles
+    status, headers, body = fetch(f"{giant.url}/base/16/c/0/0")
+    assert status == 200 and len(body) == 36 * TILE_BYTES + INDEX_BYTES == int(headers["Content-Length"])
+
+
+def test_the_synthetic_lake_is_flat_with_a_gentle_shore_and_no_walls():
+    random = np.random.default_rng(examples.SYNTHETIC_SEED)
+    terrain, water = examples._synthetic_terrain(random)
+    slope, _ = examples._slope_and_northness(terrain)
+    assert water.sum() > 20_000
+    lake_level = terrain[water].max()
+    assert terrain[water].min() == lake_level  # a flat surface
+    rows, cols = np.nonzero(water)
+    row_numbers, col_numbers = np.mgrid[0:2000, 0:2000]
+    near = np.hypot(row_numbers - rows.mean(), col_numbers - cols.mean()) * 2.0 < examples.LAKE_RADII[1]
+    assert (terrain[near & ~water] >= lake_level).all()  # the ground only goes up from the water
+    assert math.degrees(slope.max()) < 60  # nowhere a wall

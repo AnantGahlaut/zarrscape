@@ -1,19 +1,23 @@
 import hashlib
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pytest
 import rasterio
+import rasterio.errors
 from rasterio.transform import from_origin
 
 from zarrscape import examples
 from zarrscape.examples import BANNER_SNOW_LEVELS, banner_summit, cache_folder, download_banner_data
+from zarrscape.store import Store
 
 # a miniature Banner: 600 m x 540 m at the real site's corner (the real bundle is 15 km x 16.5 km)
 CORNER = (637332.5, 4911543.0)
 ROWS, COLS = 180, 200
-SNOW, BARE = (0.6, 0.05), (0.1, 0.2)  # (green, shortwave infrared) reflectance: NDSI 0.846 and -0.333
+# (green, shortwave infrared) reflectance: NDSI 0.846, -0.333, and deep snow whose infrared comes out below 0
+SNOW, BARE, DEEP_SNOW = (0.6, 0.05), (0.1, 0.2), (0.5, -0.01)
 
 
 def write(path, values, crs, transform, nodata=None, units=None):
@@ -63,6 +67,8 @@ def bundle(tmp_path):
     landsat_shape = (24, 26)
     snowy = np.arange(landsat_shape[1])[np.newaxis, :].repeat(landsat_shape[0], axis=0) < 13
     green, infrared = reflectance_codes((SNOW, BARE), 0.0000275, -0.2, landsat_shape, snowy)
+    deep = reflectance_codes((DEEP_SNOW, DEEP_SNOW), 0.0000275, -0.2, (6, 6), np.ones((6, 6), dtype=bool))
+    green[8:14, 2:8], infrared[8:14, 2:8] = deep
     landsat = np.stack([green, green, green, infrared, infrared])  # blue, green, red, NIR, SWIR (only 2 and 5 used)
     write(
         folder / "banner_summit_landsat8_2021-03-16_30m.tif",
@@ -118,9 +124,10 @@ def test_banner_is_built_from_the_bundle_with_every_layer(bundle, sentinel, tmp_
     assert layers["snow_index_landsat8@2021-03-16"]["levels"][0]["cell"] == 30.0
     assert layers["snow_index_sentinel2@2021-03-14"]["levels"][0]["cell"] == 9.0
     landsat = store.read("snow_index_landsat8@2021-03-16")
-    assert np.nanmax(landsat) == pytest.approx(0.846, abs=0.002) and np.nanmin(landsat) == pytest.approx(
-        -0.333, abs=0.002
-    )
+    assert np.nanmin(landsat) == pytest.approx(-0.333, abs=0.002)
+    assert landsat[2, 1] == pytest.approx(0.846, abs=0.002)
+    # deep snow whose infrared reflectance came out just below 0 is still snow (index 1), not a hole
+    assert landsat[8, 2] == pytest.approx(1.0)
     sentinel_index = store.read("snow_index_sentinel2@2021-03-14")
     assert sentinel_index[5, 5] == pytest.approx(0.846, abs=0.002)
     assert store.read("near_infrared_sentinel2@2021-03-14")[5, 5] == pytest.approx(0.35, abs=1e-4)
@@ -183,4 +190,61 @@ def test_the_real_banner_summit_builds_from_the_internet(tmp_path):
     store = banner_summit(tmp_path / "banner.zarr")
     assert store.validate() == []
     assert store.grid.shape == (5515, 5059)
-    assert np.nanmean(store.read("snow_index_sentinel2@2021-03-14") > 0.4) > 0.9  # mid-March: snow almost everywhere
+    snow_index = store.read("snow_index_sentinel2@2021-03-14")
+    assert np.mean(snow_index[~np.isnan(snow_index)] > 0.4) > 0.9  # mid-March: snow almost everywhere
+
+
+def test_an_unreachable_sentinel_is_found_before_anything_is_built(bundle, tmp_path, monkeypatch):
+    monkeypatch.setattr(examples, "BANNER_SENTINEL_2", "http://127.0.0.1:9/nothing-here/")
+    with pytest.raises(ValueError, match="Sentinel-2 can't be read .* pass sentinel=False"):
+        banner_summit(tmp_path / "banner.zarr", data_folder=bundle)
+    assert not (tmp_path / "banner.zarr").exists()
+
+
+def test_a_banner_build_stopped_part_way_is_finished_by_running_it_again(bundle, sentinel, tmp_path, monkeypatch):
+    original = examples._add_sentinel
+
+    def internet_drops(store, built, workers):
+        raise rasterio.errors.RasterioIOError("CURL error: Could not connect")
+
+    monkeypatch.setattr(examples, "_add_sentinel", internet_drops)
+    with pytest.raises(ValueError, match="every other layer is built: run banner_summit again to finish"):
+        banner_summit(tmp_path / "banner.zarr", data_folder=bundle)
+    assert len(Store.open(tmp_path / "banner.zarr").layers) == 4
+    monkeypatch.setattr(examples, "_add_sentinel", original)
+    store = banner_summit(tmp_path / "banner.zarr", data_folder=bundle)
+    assert len(store.layers) == 6 and store.validate() == []
+    other = Store.create(tmp_path / "other.zarr", bundle / "banner_summit_dem_3m_dm.tif", title="Somewhere else")
+    with pytest.raises(ValueError, match="already exists"):
+        banner_summit(other.path, data_folder=bundle, sentinel=False)
+
+
+def test_two_downloads_at_once_both_succeed_and_failures_leave_nothing_behind(
+    bundle, file_server, tmp_path, monkeypatch
+):
+    checksums = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(bundle.glob("*.tif"))}
+    monkeypatch.setattr(examples, "BANNER_RELEASE", file_server(bundle) + "/")
+    monkeypatch.setattr(examples, "BANNER_FILES", checksums)
+    cache = tmp_path / "cache"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        folders = list(pool.map(download_banner_data, [cache, cache]))
+    assert folders[0] == folders[1]
+    assert all(
+        hashlib.sha256((folders[0] / name).read_bytes()).hexdigest() == digest for name, digest in checksums.items()
+    )
+    assert not list(folders[0].glob("*.part"))
+    monkeypatch.setattr(examples, "BANNER_RELEASE", "http://127.0.0.1:9/nothing-here/")
+    with pytest.raises(ValueError, match="couldn't download .* pass data_folder= with the files"):
+        download_banner_data(tmp_path / "offline")
+    assert not list((tmp_path / "offline" / "banner_summit_v1").glob("*.part"))
+
+
+def test_an_empty_or_relative_cache_variable_is_never_the_current_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv("ZARRSCAPE_CACHE", "")
+    monkeypatch.setenv("LOCALAPPDATA", "")
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative/folder")
+    for platform in ("win32", "darwin", "linux"):
+        monkeypatch.setattr(sys, "platform", platform)
+        assert cache_folder().is_absolute(), platform
+    monkeypatch.setenv("ZARRSCAPE_CACHE", "also/relative")
+    assert cache_folder().is_absolute()
