@@ -1,0 +1,17 @@
+# Runs before every commit (installed with `pre-commit install`); never bypass it with --no-verify.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check
+      - id: ruff-format
+  - repo: local
+    hooks:
+      - id: pytest-fast
+        name: pytest (fast tests)
+        # Windows starts a program from a relative path only when it is written with backslashes; pre-commit splits
+        # the line like a POSIX shell, so each backslash is doubled
+        entry: .venv\\Scripts\\python.exe -m pytest -m "not slow" -x -q
+        language: system
+        pass_filenames: false
+        types: [python]

@@ -123,7 +123,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 
 | WP | What | Depends on | Status |
 | --- | --- | --- | --- |
-| 0 | Project setup + the quality gate (private GitHub repo, CI workflow, pre-commit, coverage, mypy) | – | ⬜ |
+| 0 | Project setup + the quality gate (private GitHub repo, CI workflow, pre-commit, coverage, mypy) | – | 🟨 2026-12-13 |
 | 1 | kinds.py + pyramid.py | 0 | ⬜ |
 | 2 | grid.py | 0 | ⬜ |
 | 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ⬜ |
