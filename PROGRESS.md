@@ -124,3 +124,44 @@ Review: a fresh reviewer found 4 bugs and 6 smaller items, all fixed:
 
 Try it:
 `.venv\Scripts\python -c "from zarrscape.pyramid import coarsen; print(coarsen([[41, 41], [11, 52]], 'mode'))"`
+
+## 2026-12-13 · WP2 grid.py · ✅
+Built: `src/zarrscape/grid.py` (exported as `zarrscape.Grid`):
+- a frozen grid of a CRS, a north-up affine transform and a shape;
+- `from_raster` (any GDAL file or URL; never reads pixels);
+- `from_bounds` (corners snapped outward to whole cells, exact at any coordinate size);
+- `utm_crs` (standard zones, both hemispheres);
+- `cell`, `bounds`, `is_geographic`, `metres_per_unit`;
+- `scaled` (whole numbers or 1 / whole numbers), `level`;
+- `factor_to` / `aligned` (CRS, corner and cell ratio, checked at the far corner; shapes may differ, QUESTIONS.md
+  Q5);
+- `to_xy` / `to_rowcol` / `contains`;
+- `to_json` / `from_json` (rebuilt from WKT; EPSG reported only for exact matches).
+
+Tests: 161 passed in the whole suite (37 for the grid, incl. doctests), coverage 100 %. Among them:
+- test_from_raster_never_reads_the_pixels (a 200,000 x 200,000 sparse file);
+- test_from_bounds_keeps_tenth_of_a_metre_corners_at_utm_northings (2,000 random grids);
+- test_from_bounds_snaps_negative_coordinates_outward;
+- test_equal_grids_built_different_ways_hash_the_same;
+- test_utm_crs_picks_the_standard_zone_and_hemisphere;
+- test_scaled_coarser_and_finer_keep_the_corner (2, 1/2, 1/3);
+- test_a_cell_size_that_drifts_across_a_huge_grid_does_not_line_up;
+- test_json_keeps_a_crs_that_only_resembles_an_epsg_code;
+- test_json_round_trip_with_a_crs_that_has_no_epsg_code;
+- test_rotated_sheared_and_upside_down_grids_are_refused;
+- test_non_finite_numbers_wrong_lengths_and_non_map_crs_are_refused.
+
+CI: https://github.com/AnantGahlaut/zarrscape/actions/runs/49211110565, green on every job.
+
+Review: a fresh reviewer found 4 bugs and 5 smaller items, all fixed:
+- snapping added an extra row or column for 36 % of 0.1 m grids at UTM northings;
+- equal grids hashed differently (pyproj hashes WKT text);
+- JSON turned a custom UTM into an EPSG code matched at only 70 %;
+- the alignment tolerance grew with the grid's size;
+- `Grid` wasn't exported;
+- NaN corners and vertical CRSs were accepted;
+- a misleading longitude error;
+- tests that checked less than their names.
+
+Try it:
+`.venv\Scripts\python -c "import zarrscape as zs; print(zs.Grid.utm_crs(-115.2, 44.3))"`
