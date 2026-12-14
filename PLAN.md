@@ -4,8 +4,8 @@
 model output) on 3D terrain in a window, streaming only the tiles the camera needs. The same store and viewer work
 on a laptop and on any static web host (GitHub Pages, S3, the lab's server), with no server code.
 
-**Deadline:** v0.1 on PyPI around **Sat 3 Jan 2027** (moved from Dec 31 for Zarr v3, Anant 2026-12-13); 0.2 around
-Jan 14; v1 in Feb 2027.
+**Deadline:** v0.1 on PyPI around **Mon 5 Jan 2027** (moved from Dec 31 for Zarr v3, then from Jan 3 for precise data
+and the value readout; Anant 2026-12-13); 0.2 around Jan 16; v1 in Feb 2027.
 
 **Starting point:** the AGU 2026 demo (`<research repo>/results/snow_depth_agu2026_site`, live at
 anantgahlaut.github.io/snow-depth-agu2026). Its viewer already does tiled streaming, split view, auto/fixed resolution,
@@ -156,6 +156,8 @@ Files stay manageable because tiles are sharded (section 3). A 1 m, 1,000 km sto
 | size | no maximum (section 1e): per-tile detail, tile cache, precision, block-wise resumable builder, forced resolution with cost warnings |
 | format | the demo format, written down in `docs/format.md` (section 3) |
 | viewer | a new tile engine (section 1e) with the AGU viewer's interface: menu built from the store's layers (grouped by kind, with a date picker), one map or two linked maps, auto / forced resolution, terrain at the colours' resolution, exaggeration slider, legend, fps + resolution box, touch + mouse, full-screen button |
+| precise data | section D14: int16 display tiles + a full-precision copy per layer; `read(precise=True)`; existing Zarr arrays / xarray as inputs |
+| value readout | tap or click a cell: its exact value (from the precise copy), units and coordinates |
 | `view()` | local server (HTTP range requests, quiet) + app window / tab; in local Jupyter, an iframe (`zs.view(store, inline=True)`) |
 | `publish()` | static folder: viewer + store; offline copy (service worker, versioned) of the whole store when small (default under 1 GB: whole shard files, ranges answered from the saved copy), otherwise of the tiles already viewed |
 | CLI | `view`, `publish`, `demo` |
@@ -166,8 +168,8 @@ Files stay manageable because tiles are sharded (section 3). A 1 m, 1,000 km sto
 
 **Coming in 0.2 (~Jan 14):** RGB imagery (3-band images drawn as the image), the time-series player (date slider + play).
 
-**Not in v0 (moved to v1):** xarray cubes / Zarr groups as inputs (NetCDF and HDF5 rasters already work
-through GDAL), terrain download (3DEP / Copernicus), value readout, compare / swipe, 2D mode, markers (e.g. SNOTEL pins), anywidget for Colab /
+**Not in v0 (moved to v1):** xarray cubes with extra dimensions (time, band) as one input (2D arrays and DataArrays
+are in v0), terrain download (3DEP / Copernicus), compare / swipe, 2D mode, markers (e.g. SNOTEL pins), anywidget for Colab /
 VS Code, the MkDocs site, the SnowEx atlas HDF5 reader, the in-situ points tool. The **exaggeration slider moves into
 v0**: flat places (fields, coasts) need more of it than mountains, and the default comes from the relief.
 
@@ -259,8 +261,8 @@ works without system packages.
 | Wed 24 – Fri 26 | holidays | light: fixes from review | |
 | Sat 27 – Mon 29 | review | publish.py (offline copy with shards), cli.py, headless viewer checks, README, CI | **M4: `zarrscape demo` + `publish` work** |
 | Tue 30 – Thu 1 | OK each outward step | build the wheel, install into a clean venv (Windows, Linux, macOS via CI), TestPyPI upload | **M5: `pip install` from TestPyPI works in a fresh venv** |
-| Fri 2 – Sat 3 | final review; GitHub + PyPI accounts | fixes; GitHub public; PyPI 0.1.0 | **v0.1.0 released** |
-| ~Wed 14 Jan | | RGB imagery, time-series player | **0.2** |
+| Fri 2 – Mon 5 | final review; GitHub + PyPI accounts | fixes; GitHub public; PyPI 0.1.0 | **v0.1.0 released** |
+| ~Fri 16 Jan | | RGB imagery, time-series player | **0.2** |
 
 Zarr v3 + sharding adds ~2.5 days, so the release moves to about Jan 3 with nothing cut (Anant, 2026-12-13).
 **Dec 23 checkpoint:** if behind, Anant chooses what moves to 0.2. Never cut:
@@ -299,7 +301,11 @@ This replaces the mixed way of working agreed earlier the same day.
 | D10 | rasterio + pyproj | required, with lots of user choice (Anant, 2026-12-13) |
 | D11 | The base | the main map is called "base"; everything lives on its grid at its resolution by default; the user chooses the base, its resolution, the mapping math and the pyramid math (sections 1b–1c) (Anant, 2026-12-13) |
 | D12 | Map types | v0: continuous, terrain, differences + radar, categorical, several dates per layer; 0.2 (~Jan 14): RGB imagery, time-series player (Anant, 2026-12-13) |
-| D13 | Release date | v0.1 around Jan 3, keeping everything in its scope (Anant, 2026-12-13) |
+| D13 | Release date | v0.1 around Jan 5, keeping everything in its scope (Anant, 2026-12-13) |
+| D14 | Precise data | display tiles are always int16; a full-precision copy of every layer (the source's own type, e.g. float64, level 0 only) is kept in the store by default (`precise=False` to save space); `store.read(key, precise=True)`; the viewer shows a tapped cell's exact value from it (Anant, 2026-12-13) |
+| D15 | Errors vs warnings | errors: an unknown kind, values that don't fit a precision the user set, anything that would clip or drop values. Warning + auto-fit: a kind's default step that can't fit the data's range (Anant, 2026-12-13) |
+| D16 | `nearest` coarsening | the first cell of the 2 x 2 group that has data (top-left first); `mode` ties go to the smaller value (Anant, 2026-12-13) |
+| D17 | Existing Zarr data | existing Zarr arrays and xarray DataArrays (e.g. float64) are inputs in v0 (moved from v1) (Anant, 2026-12-13) |
 
 **Still to decide (before Dec 27):**
 
