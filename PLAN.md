@@ -312,6 +312,8 @@ This replaces the mixed way of working agreed earlier the same day.
 | D21 | Height units | from the band's unit tag, then the vertical part of the CRS. Unknown = metres, except when the horizontal CRS is in feet: then an error asks for `vertical_units="m"` or `"ft"` (a feet DEM read as metres is 3.28 x too tall) (Anant, 2026-12-13) |
 | D22 | Workers | threads, not processes (works on Windows, `transform` functions work, GDAL and gzip run in parallel on threads). Each worker owns whole shards and works in 4096 x 4096 pieces (about 1 GB each, whatever the input size). Default: CPU count - 1, capped so the workers fit in half the RAM (Anant, 2026-12-13) |
 | D23 | Crop bounds | `bounds_crs="store"` (default), `"lonlat"` or any EPSG / WKT; never guessed from the numbers (Anant, 2026-12-13) |
+| D24 | After a rebuild | the old store or layer is deleted only once the new one is fully built and in place; nothing else is ever deleted (Anant, 2026-12-14) |
+| D25 | A height unit zarrscape doesn't recognise | an error asking for `vertical_units`; only a file that states no unit at all is taken as metres (D21) (Anant, 2026-12-14) |
 
 **Still to decide (before Dec 27):**
 

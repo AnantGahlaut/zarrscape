@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import shutil
@@ -196,12 +197,12 @@ def test_heights_in_feet_become_metres(tmp_path):
     store = Store.create(tmp_path / "s.zarr", tagged)
     assert store.read("base", precise=True)[10, 10] == pytest.approx(304.8)
     assert store.layers[0]["units"] == "m"
-    assert store.layers[0]["recipe"]["vertical_units"] == "file -> 0.3048 m per unit"
+    assert store.layers[0]["recipe"]["vertical_units"] == "file -> 'ft' = 0.3048 m"
     store.add_layer("other_dem", tagged, kind="terrain", vertical_units="m")
     assert store.read("other_dem", precise=True)[10, 10] == pytest.approx(1000.0)
     # a compound CRS whose heights are in US survey feet (NAD83 / UTM 11N + NAVD88 height (ftUS))
     compound = write_tiff(tmp_path / "compound.tif", feet, "EPSG:26911+6360", from_origin(600000, 5000000, 10, 10))
-    assert open_raster(compound).height_metres == pytest.approx(1200 / 3937)
+    assert open_raster(compound).vertical_crs_metres == pytest.approx(1200 / 3937)
     in_compound = Store.create(tmp_path / "c.zarr", compound)
     assert in_compound.read("base", precise=True)[10, 10] == pytest.approx(304.8006, abs=1e-4)
 
@@ -211,7 +212,7 @@ def test_height_units_are_checked():
     raster = array_raster(np.ones((2, 2)), grid)
     assert height_factor(raster, "file") == (1.0, "file -> m (not stated)")
     assert height_factor(raster, "US survey foot")[0] == pytest.approx(1200 / 3937)
-    with pytest.raises(ValueError, match="vertical_units must be 'file' or one of"):
+    with pytest.raises(ValueError, match="vertical_units must be 'file' or a unit such as"):
         height_factor(raster, "furlongs")
 
 
@@ -760,7 +761,7 @@ def test_a_store_rebuild_stopped_part_way_resumes(site, tmp_path, monkeypatch):
     assert (tmp_path / "site.zarr.rebuild" / "zarrscape.json").is_file()
     assert site.grid.cell == (10.0, 10.0)  # the store as it was until the rebuild finishes
     with pytest.raises(ValueError, match="an unfinished rebuild with other choices"):
-        site.rebuild(resolution=30, sources={"ones@2021-03-15": 1}, transforms={"doubled": abs})
+        site.rebuild(resolution=30, sources={"ones@2021-03-15": np.ones((100, 100))}, transforms={"doubled": abs})
     site.rebuild(sources={"ones@2021-03-15": np.ones((300, 300))}, transforms={"doubled": lambda values: values})
     assert [layer["key"] for layer in site.layers] == ["base", "ramp", "ones@2021-03-15", "doubled"]
     assert site.validate() == []
@@ -815,7 +816,7 @@ def test_more_ways_rasters_say_where_they_are(tmp_path):
     # coordinates that can't place cells: text, or one value
     assert readers._transform_from_coordinates(np.array(["a", "b"]), np.array([0.0, 1.0])) is None
     assert readers._transform_from_coordinates(np.array([1.0]), np.array([0.0, 1.0])) is None
-    assert readers._height_metres(None, CRS("EPSG:26911+6360")) == pytest.approx(1200 / 3937)
+    assert readers._vertical_crs_metres(CRS("EPSG:26911+6360")) == pytest.approx(1200 / 3937)
     with pytest.raises(ValueError, match="doesn't match its grid's"):
         open_raster((np.ones((2, 3)), Grid(UTM_11N, (10.0, 0, 600000.0, 0, -10.0, 5000000.0), (2, 2))))
 
@@ -860,15 +861,8 @@ def test_rebuilds_keep_classes_ranges_bounds_and_the_ground(tmp_path, site):
     site.rebuild_layer("ramp")
     assert site.validate() == []
     cropped = Store.create(tmp_path / "cropped.zarr", tmp_path / "dem.tif", bounds=(600500, 4997500, 601500, 4998500))
-    (tmp_path / "cropped.zarr.old").mkdir()
-    (tmp_path / "cropped.zarr.old" / "zarrscape.json").write_text("{}")  # a leftover from an earlier rebuild
     cropped.rebuild(resolution=20)
     assert cropped.grid.bounds == (600500.0, 4997500.0, 601500.0, 4998500.0)
-    (tmp_path / "cropped.zarr.old").mkdir()
-    (tmp_path / "cropped.zarr.old" / "thesis.docx").write_text("not a store")
-    with pytest.raises(ValueError, match="isn't a zarrscape store, so it won't be deleted"):
-        cropped.rebuild(resolution=10)
-    assert (tmp_path / "cropped.zarr.old" / "thesis.docx").exists()
 
 
 def test_an_explicit_level_build_resumes_where_it_stopped(tmp_path, monkeypatch):
@@ -898,3 +892,233 @@ def test_an_explicit_level_build_resumes_where_it_stopped(tmp_path, monkeypatch)
     for level in range(3):
         assert np.array_equal(store.read("depth", level), finished.read("depth", level), equal_nan=True)
     assert store.validate() == []
+
+
+# ---------------------------------------------------------------------- fixes from the WP4 review
+def test_going_much_coarser_reads_the_source_in_small_parts(monkeypatch):
+    fine = Grid(UTM_11N, (1.0, 0, 600000.0, 0, -1.0, 5000000.0), (2000, 2000))
+    values = np.random.default_rng(5).normal(size=(2000, 2000))
+    target = Grid(UTM_11N, (10.0, 0, 600000.0, 0, -10.0, 5000000.0), (200, 200))
+    shifted = Grid(UTM_11N, (10.0, 0, 600003.0, 0, -10.0, 5000000.0), (200, 200))  # no exact copy
+    whole = MappedRaster(array_raster(values, fine), shifted, "average")[:, :]
+    monkeypatch.setattr(readers, "MAX_SOURCE_CELLS", 100_000)
+    raster = array_raster(values, fine)
+    windows = []
+    original_read = raster.read
+
+    def spying_read(row_start, row_stop, col_start, col_stop):
+        windows.append((row_stop - row_start) * (col_stop - col_start))
+        return original_read(row_start, row_stop, col_start, col_stop)
+
+    raster.read = spying_read
+    parts = MappedRaster(raster, shifted, "average")
+    assert parts.part_size == 31  # 31 x 31 coarse cells = about 100,000 fine cells
+    assert np.allclose(parts[:, :], whole, rtol=0, atol=1e-12, equal_nan=True)
+    assert max(windows) < 200_000  # each part reads its own small window, plus the kernel's margin
+    assert target.shape == parts.shape
+
+
+def test_float32_coordinates_are_evenly_spaced_enough():
+    lat = (44.35 - ONE_ARC_SECOND * (np.arange(360) + 0.5)).astype("float32")
+    lon = (-115.25 + ONE_ARC_SECOND * (np.arange(400) + 0.5)).astype("float32")
+    data_array = xarray.DataArray(np.ones((360, 400)), dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    raster = open_raster(data_array)
+    assert raster.crs == CRS(4326)
+    # float32 longitudes near -115 are only good to about 1e-5 degrees, so the cell is good to about 1e-4
+    assert raster.transform.a == pytest.approx(ONE_ARC_SECOND, rel=1e-3)
+
+
+def test_a_stale_geotransform_loses_to_the_coordinates_in_zarr(tmp_path):
+    group = zarr.open_group(tmp_path / "sliced.zarr", mode="w")
+    group.create_array("y", data=4999000.0 - 5.0 - 10.0 * np.arange(3))
+    group.create_array("x", data=600500.0 + 5.0 + 10.0 * np.arange(4))
+    values = group.create_array("depth", shape=(3, 4), dtype="float64", dimension_names=("y", "x"))
+    # left over from the whole scene, before it was sliced
+    values.attrs.update({"crs": UTM_11N, "GeoTransform": "600000.0 10.0 0.0 5000000.0 0.0 -10.0"})
+    assert open_raster(tmp_path / "sliced.zarr" / "depth").transform == Affine(10, 0, 600500, 0, -10, 4999000)
+
+
+def test_height_unit_tags_in_many_spellings_and_unknown_ones_are_errors(tmp_path):
+    grid = Grid(UTM_11N, (10.0, 0, 600000.0, 0, -10.0, 5000000.0), (4, 4))
+    for tag, metres in (
+        ("Foot (International)", 0.3048),
+        ("feet (US survey)", 1200 / 3937),
+        ("ft US", 1200 / 3937),
+        ("metres above sea level", 1.0),
+        ("cm", 0.01),
+    ):
+        raster = array_raster(np.ones((4, 4)), grid)
+        raster.units = tag
+        assert height_factor(raster, "file")[0] == pytest.approx(metres), tag
+    raster = array_raster(np.ones((4, 4)), grid)
+    raster.units = "furlongs"
+    with pytest.raises(ValueError, match="says its heights are in 'furlongs', which zarrscape doesn't recognise"):
+        height_factor(raster, "file")
+    raster.vertical_crs_metres = 0.3048  # a vertical CRS that says it settles it
+    assert height_factor(raster, "file")[0] == 0.3048
+    assert readers.unit_metres("") is None
+
+
+def test_nan_nodata_never_reaches_zarrscape_json_and_float_nodata_matches_its_type(tmp_path):
+    values = np.full((20, 20), 5.0, dtype="float32")
+    values[0, 0] = np.nan
+    values[1, 1] = -9999.9
+    path = write_tiff(
+        tmp_path / "nan.tif", values, f"EPSG:{UTM_11N}", from_origin(600000, 5000000, 10, 10), nodata=float("nan")
+    )
+    store = Store.create(tmp_path / "s.zarr", path, base_kind="continuous")
+
+    def refuse(constant):
+        raise ValueError(f"not JSON: {constant}")
+
+    description = json.loads((store.path / "zarrscape.json").read_text(), parse_constant=refuse)
+    assert description["layers"][0]["recipe"]["nodata"] is None
+    store.add_layer("masked", path, nodata=-9999.9)  # rounded to float32 like the cells
+    assert np.isnan(store.read("masked")[1, 1])
+    store.add_layer("nan_choice", path, nodata=np.nan)
+    assert (
+        next(layer for layer in store.layers if layer["key"] == "nan_choice")["recipe"]["arguments"]["nodata"] is None
+    )
+
+
+def test_crs_objects_are_saved_as_text_and_unsaveable_choices_are_refused_first(tmp_path, dem_in_degrees):
+    store = Store.create(
+        tmp_path / "s.zarr",
+        dem_in_degrees,
+        crs=CRS(32611),
+        bounds_crs=rasterio.crs.CRS.from_epsg(4326),
+        bounds=(-115.24, 44.26, -115.16, 44.34),
+    )
+    arguments = store.layers[0]["recipe"]["arguments"]
+    assert CRS(arguments["crs"]) == CRS(32611) and CRS(arguments["bounds_crs"]) == CRS(4326)
+    with pytest.raises(ValueError, match="can't be saved in the store's recipe"):
+        Store.create(tmp_path / "t.zarr", dem_in_degrees, label=object())
+    assert not (tmp_path / "t.zarr").exists()  # refused before anything was written
+    with pytest.raises(ValueError, match="can't be saved in the store's recipe"):
+        store.add_layer("bad_range", dem_in_degrees, range=(float("nan"), 1.0))
+    assert not (store.path / "bad_range").exists()
+
+
+def test_a_relative_source_is_saved_as_a_full_path(tmp_path, monkeypatch):
+    first = tmp_path / "a"
+    second = tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    transform = from_origin(600000, 5000000, 10, 10)
+    write_tiff(first / "dem.tif", np.full((20, 20), 1000.0), f"EPSG:{UTM_11N}", transform, units="m")
+    write_tiff(second / "dem.tif", np.full((20, 20), 2000.0), f"EPSG:{UTM_11N}", transform, units="m")
+    monkeypatch.chdir(first)
+    store = Store.create(tmp_path / "s.zarr", "dem.tif")
+    store.add_layer("again", "dem.tif", kind="terrain")
+    assert store.layers[1]["recipe"]["arguments"]["source"] == str((first / "dem.tif").resolve())
+    monkeypatch.chdir(second)
+    store.rebuild_layer("again")
+    assert store.read("again", precise=True)[0, 0] == 1000.0  # still the first folder's file
+
+
+def test_resuming_a_changed_array_with_the_same_range_is_refused(tmp_path):
+    grid = Grid(UTM_11N, (10.0, 0, 600000.0, 0, -10.0, 5000000.0), (300, 300))
+    store = Store.create(tmp_path / "s.zarr", (hills(300, 300), grid), tiles_per_shard=1)
+    original = np.random.default_rng(0).normal(size=(300, 300))
+    original[0, 0], original[0, 1] = -10.0, 10.0
+    original_getitem = MappedRaster.__getitem__
+    reads = [0]
+
+    def failing(self, key):
+        reads[0] += 1
+        if reads[0] > 5:
+            raise OSError("disk unplugged")
+        return original_getitem(self, key)
+
+    MappedRaster.__getitem__ = failing
+    try:
+        with pytest.raises(OSError):
+            store.add_layer("noise", original, workers=1)
+    finally:
+        MappedRaster.__getitem__ = original_getitem
+    corrected = original.copy()
+    corrected[100:200, 100:200] *= 0.5  # same minimum and maximum, other values
+    with pytest.raises(ValueError, match="values changed since its unfinished build began"):
+        store.add_layer("noise", corrected, workers=1)
+
+
+def test_a_crashed_rebuild_never_leaves_holes_in_a_new_layer_of_the_same_name(site, monkeypatch):
+    original = MappedRaster.__getitem__
+    reads = [0]
+
+    def failing(self, key):
+        reads[0] += 1
+        if reads[0] > 5:
+            raise OSError("disk unplugged")
+        return original(self, key)
+
+    monkeypatch.setattr(MappedRaster, "__getitem__", failing)
+    with pytest.raises(OSError):
+        site.rebuild_layer("ramp", resampling="cubic", workers=1)
+    monkeypatch.setattr(MappedRaster, "__getitem__", original)
+    site.remove_layer("ramp")
+    assert not (site.path / "_build" / "ramp").exists() and not (site.path / "_rebuild").exists()
+    site.add_layer("ramp", site.path.parent / "ramp30.tif", resampling="cubic", workers=1)
+    assert not np.isnan(site.read("ramp", precise=True)[5:-5, 5:-5]).any()
+    assert site.validate() == []
+
+
+def test_a_failed_swap_puts_the_old_store_back_and_a_rerun_finishes(site, tmp_path, monkeypatch):
+    keep = tmp_path / "site.zarr.before-rebuild"
+    keep.mkdir()
+    (keep / "notes.txt").write_text("someone's own folder")
+    arrays = {"sources": {"ones@2021-03-15": np.ones((150, 150))}, "transforms": {"doubled": lambda values: values}}
+    real_replace = os.replace
+    calls = [0]
+
+    def locked_on_the_second_rename(source, target):
+        # the swap's second rename moves the new store into place; it fails once, as a locked folder would
+        if str(source).endswith("site.zarr.rebuild"):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise PermissionError("the folder is in use (e.g. OneDrive)")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", locked_on_the_second_rename)
+    with pytest.raises(PermissionError):
+        site.rebuild(resolution=20, **arrays)
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert Store.open(tmp_path / "site.zarr").grid.cell == (10.0, 10.0)  # the old store is back in place
+    assert (tmp_path / "site.zarr.rebuild").is_dir()
+    site.rebuild(resolution=20, **arrays)  # resumes from the finished new store
+    assert site.grid.cell == (20.0, 20.0)
+    assert (keep / "notes.txt").read_text() == "someone's own folder"  # never touched
+    assert not (tmp_path / "site.zarr.rebuild").exists() and not (tmp_path / "site.zarr.before-rebuild-2").exists()
+
+
+def test_a_rebuild_stopped_between_its_two_renames_is_finished_by_the_next_one(site, tmp_path):
+    shutil.copytree(site.path, tmp_path / "site.zarr.rebuild")  # a finished new store
+    os.replace(site.path, tmp_path / "moved-aside")  # the first rename happened, then the power went
+    site.rebuild()
+    assert (tmp_path / "site.zarr" / "zarrscape.json").is_file() and not (tmp_path / "site.zarr.rebuild").exists()
+    assert site.validate() == []
+
+
+def test_a_rebuild_checks_every_layer_fits_before_building_anything(site, tmp_path):
+    site.add_layer("levels", tmp_path / "dem.tif", kind="terrain", levels=[10, 30, 90])
+    arrays = {"sources": {"ones@2021-03-15": np.ones((150, 150))}, "transforms": {"doubled": lambda values: values}}
+    with pytest.raises(ValueError, match=r"don't fit the rebuilt base: 'levels': levels start with .* 20 m"):
+        site.rebuild(resolution=20, **arrays)
+    assert not (tmp_path / "site.zarr.rebuild").exists()
+    with pytest.raises(TypeError, match="rebuild has no choice colour for 'levels'"):
+        site.rebuild(resolution=20, changes={"levels": {"colour": "red"}}, **arrays)
+    site.rebuild(resolution=20, changes={"levels": {"levels": [20, 60, 180]}}, **arrays)
+    levels = next(layer for layer in site.layers if layer["key"] == "levels")["levels"]
+    assert [level["cell"] for level in levels] == [20.0, 60.0, 180.0]
+
+
+def test_smaller_reader_choices():
+    terrain_kind = kind_info("terrain")
+    with pytest.raises(ValueError, match="resampling must be 'auto' or one of"):
+        choose_resampling("gauss", terrain_kind, 10, 30)
+    assert parse_factor("2X") == 2
+    base = Grid(UTM_11N, (10.0, 0, 600000.0, 0, -10.0, 5000000.0), (100, 100))
+    halfway = array_raster(np.ones((10, 10)), Grid(UTM_11N, (25.0, 0, 600000.0, 0, -25.0, 5000000.0), (10, 10)))
+    assert layer_grid(halfway, base, resolution="native")[0].cell == (30.0, 30.0)  # 2.5 rounds up, to 3
+    with pytest.raises(ValueError, match="the _FillValue attribute 'not a number' isn't a number"):
+        readers._nodata_from_attributes({"_FillValue": "not a number"}, np.dtype("float64"))

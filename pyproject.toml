@@ -41,7 +41,7 @@ include = ["src/zarrscape", "tests", "README.md", "LICENSE", "pyproject.toml"]
 [tool.pytest.ini_options]
 testpaths = ["src", "tests"]
 markers = ["slow: takes more than 30 s (run with -m slow)"]
-addopts = "-ra --strict-markers --doctest-modules"   # docstring examples are tests too
+addopts = "-ra --strict-markers --doctest-modules -m 'not slow'"   # docstring examples are tests too; slow tests run with -m slow
 filterwarnings = [
     # rasterio very rarely warns this from a worker thread while reprojecting arrays; the results are right (checked
     # over 12,000 threaded reprojections against single-threaded ones, and by the any-worker-count test)

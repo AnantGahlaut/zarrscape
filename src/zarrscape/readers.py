@@ -37,33 +37,23 @@ from zarrscape.grid import Grid
 from zarrscape.kinds import KindInfo
 
 PHASE_MEAN = "phase-mean"  # the circular mean: average cos and sin, then take the angle (not a GDAL method)
-RESAMPLING_METHODS = (*(method.name for method in Resampling), PHASE_MEAN)
+# GDAL's methods that reproject (gauss is for overviews only and reproject refuses it), and the circular mean
+RESAMPLING_METHODS = (*(method.name for method in Resampling if method.name != "gauss"), PHASE_MEAN)
 # methods whose results are always values of the source (so integers stay integers)
 VALUE_PRESERVING = frozenset({"nearest", "mode", "min", "max", "med", "q1", "q3"})
-# metres per unit for the height units zarrscape recognises (a band's unit tag, or the user's vertical_units)
-HEIGHT_UNITS = {
-    "m": 1.0,
-    "metre": 1.0,
-    "meter": 1.0,
-    "metres": 1.0,
-    "meters": 1.0,
-    "ft": 0.3048,
-    "foot": 0.3048,
-    "feet": 0.3048,
-    "international foot": 0.3048,
-    "us-ft": 1200 / 3937,
-    "us_ft": 1200 / 3937,
-    "ftus": 1200 / 3937,
-    "us survey foot": 1200 / 3937,
-    "us survey feet": 1200 / 3937,
-    "foot_us": 1200 / 3937,
-    "cm": 0.01,
-    "mm": 0.001,
-}
+FOOT = 0.3048
+US_SURVEY_FOOT = 1200 / 3937
+METRE_WORDS = ("m", "metre", "meter", "metres", "meters")
+CENTIMETRE_WORDS = ("cm", "centimetre", "centimeter", "centimetres", "centimeters")
+MILLIMETRE_WORDS = ("mm", "millimetre", "millimeter", "millimetres", "millimeters")
+FOOT_WORDS = ("ft", "foot", "feet", "ftus")
 X_NAMES = ("x", "lon", "longitude", "easting", "east")
 Y_NAMES = ("y", "lat", "latitude", "northing", "north")
-DENSIFY_POINTS = 21  # points along each edge when bounds are moved to another CRS (edges curve)
+DENSIFY_POINTS = 101  # points along each edge when bounds are moved to another CRS (edges curve)
 WARP_MEMORY_MB = 512
+# a reprojected block reads at most about this many source cells at a time (going coarser, each target cell needs
+# many source cells, so a block is reprojected in parts)
+MAX_SOURCE_CELLS = 16_777_216
 
 
 @dataclass
@@ -81,7 +71,7 @@ class Raster:
     dtype: np.dtype[Any]
     nodata: float | None
     units: str | None
-    height_metres: float | None  # metres per height unit, from the unit tag or the vertical CRS; None = not stated
+    vertical_crs_metres: float | None  # metres per height unit of the vertical CRS, if it has one
     classes: dict[float, tuple[str | None, str | None]] | None  # value: (name, colour) from the file
     name: str  # for messages and recipes: a path, "zarr array 'sst'", "xarray DataArray 'sst'", ...
     identity: dict[str, Any] | None  # path, size and modified time of a local file (None for anything else)
@@ -184,9 +174,9 @@ def _gdal_raster(path: str, band: int) -> Raster:
         transform=transform,
         shape=shape,
         dtype=dtype,
-        nodata=None if nodata is None else float(nodata),
+        nodata=None if nodata is None or math.isnan(nodata) else float(nodata),
         units=unit_tag,
-        height_metres=_height_metres(unit_tag, full_crs),
+        vertical_crs_metres=_vertical_crs_metres(full_crs),
         classes=_gdal_classes(colours, local_file, band),
         name=path,
         identity=identity,
@@ -227,13 +217,17 @@ def _zarr_raster(array: zarr.Array[Any], parent: zarr.Group | None, name: str, r
     if parent is not None and isinstance(grid_mapping, str) and grid_mapping in parent:
         mapping_attributes = dict(parent[grid_mapping].attrs)
         crs = crs or _crs_from_attributes(mapping_attributes)
-    transform = _transform_from_attributes(attributes) or _transform_from_attributes(mapping_attributes)
-    if transform is None and parent is not None and dimensions is not None:
+        if crs is None and mapping_attributes.get("grid_mapping_name"):
+            crs = CRS.from_cf(mapping_attributes)
+    # the coordinates first (as xarray does): a GeoTransform attribute can be left over from before a slice
+    transform = None
+    if parent is not None and dimensions is not None:
         y_name, x_name = dimensions
         if y_name in parent and x_name in parent:
             y_values = _get_array(parent, y_name)[:]
             x_values = _get_array(parent, x_name)[:]
             transform = _transform_from_coordinates(np.asarray(y_values), np.asarray(x_values))
+    transform = transform or _transform_from_attributes(attributes) or _transform_from_attributes(mapping_attributes)
     if crs is None and dimensions is not None and _are_lat_lon(dimensions):
         crs = CRS.from_epsg(4326)
     if crs is None or transform is None:
@@ -256,7 +250,7 @@ def _zarr_raster(array: zarr.Array[Any], parent: zarr.Group | None, name: str, r
         dtype=np.dtype(array.dtype),
         nodata=_nodata_from_attributes(attributes, np.dtype(array.dtype)),
         units=str(units) if units is not None else None,
-        height_metres=_height_metres(str(units) if units is not None else None, crs),
+        vertical_crs_metres=_vertical_crs_metres(crs),
         classes=None,
         name=name,
         identity=None,
@@ -311,7 +305,7 @@ def _xarray_raster(data_array: Any) -> Raster:
         dtype=np.dtype(data_array.dtype),
         nodata=nodata,
         units=str(units) if units is not None else None,
-        height_metres=_height_metres(str(units) if units is not None else None, crs),
+        vertical_crs_metres=_vertical_crs_metres(crs),
         classes=None,
         name=name,
         identity=None,
@@ -338,7 +332,7 @@ def array_raster(values: Any, grid: Grid) -> Raster:
         dtype=np.dtype(array.dtype),
         nodata=None,
         units=None,
-        height_metres=None,
+        vertical_crs_metres=None,
         classes=None,
         name="array",
         identity=None,
@@ -384,35 +378,65 @@ def _horizontal(crs: CRS) -> CRS:
     return crs
 
 
-def _height_metres(unit_tag: str | None, crs: CRS | None) -> float | None:
-    """Metres per height unit: from a band's unit tag, else the vertical part of a compound CRS; None if neither."""
-    if unit_tag:
-        known = HEIGHT_UNITS.get(unit_tag.strip().lower())
-        if known is not None:
-            return known
+def _vertical_crs_metres(crs: CRS | None) -> float | None:
+    """Find the metres per height unit of a compound CRS's vertical part (None without one)."""
     if crs is not None and crs.is_compound and len(crs.sub_crs_list) > 1:
         return float(crs.sub_crs_list[1].axis_info[0].unit_conversion_factor)
     return None
 
 
+def unit_metres(text: str) -> float | None:
+    """Read a height unit as metres per unit: "m", "ft", "US survey foot", "Foot (International)", ...; else None.
+
+    Examples
+    --------
+    >>> unit_metres("Foot (International)"), unit_metres("ft US") == 1200 / 3937, unit_metres("metres")
+    (0.3048, True, 1.0)
+    """
+    words = re.sub(r"[^a-z]+", " ", text.lower()).split()
+    if not words:
+        return None
+    if any(word in FOOT_WORDS for word in words) or words[:2] == ["us", "survey"]:
+        is_us_survey = "us" in words or "ftus" in words or "survey" in words
+        return US_SURVEY_FOOT if is_us_survey else FOOT
+    first = words[0]
+    if first in METRE_WORDS:
+        return 1.0
+    if first in CENTIMETRE_WORDS:
+        return 0.01
+    if first in MILLIMETRE_WORDS:
+        return 0.001
+    return None
+
+
 def height_factor(raster: Raster, vertical_units: str) -> tuple[float, str]:
-    """How to turn a terrain raster's heights into metres (PLAN D21); also a note for the recipe.
+    """Find how to turn a terrain raster's heights into metres (PLAN D21, D25); also a note for the recipe.
+
+    The order: the user's ``vertical_units``; else the band's unit tag; else the vertical CRS; else metres, unless
+    the map is in feet.
 
     Raises
     ------
     ValueError
-        For an unknown ``vertical_units``, or when the file doesn't say its height unit and its horizontal CRS is in
-        feet (a DEM in feet read as metres would be 3.28 times too tall).
+        For a ``vertical_units`` zarrscape doesn't recognise; a unit tag it doesn't recognise (and no vertical CRS);
+        or no stated unit at all on a map in feet (a DEM in feet read as metres would be 3.28 times too tall).
     """
+    choices = "'m', 'ft', 'us-ft', 'cm' or 'mm'"
     if vertical_units != "file":
-        factor = HEIGHT_UNITS.get(vertical_units.strip().lower())
+        factor = unit_metres(vertical_units)
         if factor is None:
-            raise ValueError(
-                f"vertical_units must be 'file' or one of {', '.join(HEIGHT_UNITS)}; got {vertical_units!r}"
-            )
+            raise ValueError(f"vertical_units must be 'file' or a unit such as {choices}; got {vertical_units!r}")
         return factor, vertical_units
-    if raster.height_metres is not None:
-        return raster.height_metres, f"file -> {raster.height_metres:g} m per unit"
+    from_tag = unit_metres(raster.units) if raster.units else None
+    if from_tag is not None:
+        return from_tag, f"file -> {raster.units!r} = {from_tag:g} m"
+    if raster.vertical_crs_metres is not None:
+        return raster.vertical_crs_metres, f"file -> vertical CRS, {raster.vertical_crs_metres:g} m per unit"
+    if raster.units:
+        raise ValueError(
+            f"{raster.name} says its heights are in {raster.units!r}, which zarrscape doesn't recognise; pass "
+            f"vertical_units ({choices})"
+        )
     horizontal = None if raster.crs.is_geographic else float(raster.crs.axis_info[0].unit_conversion_factor)
     if horizontal is not None and horizontal != 1.0:
         raise ValueError(
@@ -510,13 +534,22 @@ def _transform_from_coordinates(y_values: NDArray[Any], x_values: NDArray[Any]) 
     for values in (x_values, y_values):
         if values.ndim != 1 or values.size < 2 or not np.issubdtype(values.dtype, np.number):
             return None
-        differences = np.diff(values.astype(np.float64))
-        step = float(differences.mean())
-        if step == 0 or np.abs(differences - step).max() > 1e-6 * abs(step):
+        exact = values.astype(np.float64)
+        step = float((exact[-1] - exact[0]) / (values.size - 1))
+        # coordinates stored as float32 (common in NetCDF) are only that precise
+        stored_precision = (
+            float(np.finfo(values.dtype).eps) * float(np.abs(exact).max())
+            if np.issubdtype(values.dtype, np.floating)
+            else 0.0
+        )
+        tolerance = max(1e-6 * abs(step), 4 * stored_precision)
+        if step == 0 or np.abs(np.diff(exact) - step).max() > tolerance:
             return None
         steps.append(step)
     x_step, y_step = steps
-    return Affine(x_step, 0.0, float(x_values[0]) - x_step / 2, 0.0, y_step, float(y_values[0]) - y_step / 2)
+    first_x = float(x_values[0])
+    first_y = float(y_values[0])
+    return Affine(x_step, 0.0, first_x - x_step / 2, 0.0, y_step, first_y - y_step / 2)
 
 
 def _nodata_from_attributes(attributes: dict[str, Any], dtype: np.dtype[Any]) -> float | None:
@@ -532,7 +565,12 @@ def _nodata_from_attributes(attributes: dict[str, Any], dtype: np.dtype[Any]) ->
             try:
                 number = float(value)
             except ValueError:
-                number = float(np.frombuffer(base64.b64decode(value), dtype=dtype.newbyteorder("<"))[0])
+                try:
+                    number = float(
+                        np.frombuffer(base64.b64decode(value, validate=True), dtype=dtype.newbyteorder("<"))[0]
+                    )
+                except (ValueError, IndexError) as error:
+                    raise ValueError(f"the {key} attribute {value!r} isn't a number; pass nodata= yourself") from error
         else:
             number = float(np.asarray(value).reshape(-1)[0])
         if not math.isnan(number):
@@ -613,7 +651,7 @@ def nice_cell(size: float) -> float:
 
 def parse_factor(text: str) -> Fraction | None:
     """Read a relative resolution: ``"2x"`` (cells twice as wide) or ``"1/4"`` (a quarter as wide); else None."""
-    coarser = re.fullmatch(r"\s*(\d+)\s*x\s*", text)
+    coarser = re.fullmatch(r"\s*(\d+)\s*x\s*", text, flags=re.IGNORECASE)
     if coarser and int(coarser.group(1)) > 0:
         return Fraction(int(coarser.group(1)))
     finer = re.fullmatch(r"\s*1\s*/\s*(\d+)\s*", text)
@@ -784,7 +822,12 @@ def layer_grid(raster: Raster, base: Grid, *, resolution: Any = "base") -> tuple
         note = f"base -> {base_cell:g} m"
     elif resolution == "native":
         ratio = source_cell(raster, base.crs) / base_cell
-        factor = Fraction(max(1, round(ratio))) if ratio >= 1 else Fraction(1, max(1, round(1 / ratio)))
+        # the nearest whole multiple or fraction (halves round up, to the coarser choice)
+        factor = (
+            Fraction(max(1, math.floor(ratio + 0.5)))
+            if ratio >= 1
+            else Fraction(1, max(1, math.floor(1 / ratio + 0.5)))
+        )
         note = f"native -> {base_cell * float(factor):g} m (the base's {factor})"
     elif isinstance(resolution, str):
         parsed = parse_factor(resolution)
@@ -887,6 +930,9 @@ class MappedRaster:
         self.area = footprint(raster, target.crs)
         self.x_scale, self.y_scale = (1.0, 1.0) if self.offsets is not None else _resampling_scales(raster, target)
         self.margin = math.ceil(4 * max(1.0, 1 / self.x_scale, 1 / self.y_scale)) + 2
+        # target cells per side of the parts a block is reprojected in, so each part's source window stays small
+        source_cells_per_cell = max(1.0, 1 / self.x_scale) * max(1.0, 1 / self.y_scale)
+        self.part_size = max(1, math.isqrt(int(MAX_SOURCE_CELLS / source_cells_per_cell)))
 
     def may_have_data(self, rows: slice, cols: slice) -> bool:
         """Whether a block can hold any data (False when it lies wholly outside the raster's area)."""
@@ -931,16 +977,25 @@ class MappedRaster:
         ] = values
 
     def _reproject(self, rows: slice, cols: slice, block: NDArray[Any]) -> None:
-        """Reproject the source window this block needs into it.
+        """Reproject a block in parts small enough that each reads about ``MAX_SOURCE_CELLS`` source cells."""
+        part = self.part_size
+        for row_start in range(rows.start, rows.stop, part):
+            for col_start in range(cols.start, cols.stop, part):
+                part_rows = slice(row_start, min(row_start + part, rows.stop))
+                part_cols = slice(col_start, min(col_start + part, cols.stop))
+                if not self.may_have_data(part_rows, part_cols):
+                    continue
+                values = np.full(
+                    (part_rows.stop - part_rows.start, part_cols.stop - part_cols.start), self.fill, dtype=self.dtype
+                )
+                self._reproject_part(part_rows, part_cols, values)
+                block[
+                    row_start - rows.start : part_rows.stop - rows.start,
+                    col_start - cols.start : part_cols.stop - cols.start,
+                ] = values
 
-        Each call has its own GDAL environment: workers reproject at the same time, and GDAL's settings are shared
-        between threads otherwise.
-        """
-        with rasterio.Env():
-            self._reproject_in_environment(rows, cols, block)
-
-    def _reproject_in_environment(self, rows: slice, cols: slice, block: NDArray[Any]) -> None:
-        """Reproject the source window a block needs into it (see :meth:`_reproject`)."""
+    def _reproject_part(self, rows: slice, cols: slice, block: NDArray[Any]) -> None:
+        """Reproject the source window one part of a block needs into it."""
         window = self._source_window(rows, cols)
         if window is None:
             return

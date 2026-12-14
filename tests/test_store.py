@@ -794,7 +794,7 @@ def test_validate_ignores_stray_files_in_the_build_folder(store):
 
 def test_explicit_levels_are_made_from_level_0_by_any_factor(tmp_path, monkeypatch):
     monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
-    monkeypatch.setattr(store_module, "STRIP_SOURCE_CELLS", 256 * 25 * 3)  # a few strips per piece
+    monkeypatch.setattr(store_module, "PART_SOURCE_CELLS", 25 * 40 * 40)  # parts of 40 x 40 coarse cells at factor 5
     store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=2)
     snow = terrain() / 1000
     snow[:40, :40] = np.nan
@@ -847,3 +847,21 @@ def test_explicit_levels_must_start_at_the_layer_and_grow_by_whole_multiples(sto
             store.add_layer("snow", values, levels=levels)
     store.add_layer("snow", values, levels=[np.float32(10), 20])
     assert store.validate() == []
+
+
+def test_explicit_levels_read_level_0_in_bounded_parts(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "PART_SOURCE_CELLS", 10_000)
+    sizes = []
+    original = store_module.coarsen
+
+    def recording_coarsen(block, how, factor=2):
+        sizes.append(np.asarray(block).size)
+        return original(block, how, factor)
+
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    monkeypatch.setattr(store_module, "coarsen", recording_coarsen)
+    store.add_layer("snow", terrain() / 1000, levels=[10, 100])
+    assert max(sizes) <= 10_000
+    expected = (terrain() / 1000).reshape(60, 10, 52, 10).mean(axis=(1, 3))
+    step = store.layers[1]["scale_factor"]
+    assert np.allclose(store.read("snow", 1), expected, atol=step / 2 + 1e-9)

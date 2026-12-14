@@ -15,6 +15,7 @@ whatever the layer's size. Coarser levels are made from the full-precision value
 rounded int16 codes). A build that stops part-way resumes where it stopped.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -34,6 +35,7 @@ from typing import Any, Protocol
 import numpy as np
 import zarr
 from numpy.typing import NDArray
+from pyproj import CRS
 from zarr.codecs import GzipCodec
 
 from zarrscape.grid import Grid
@@ -68,7 +70,7 @@ BASE_KEY = "base"
 SAMPLE_SIZE = 1_000_000  # cells sampled for the colour statistics (min and max are exact)
 PIECE_SIZE = 4096  # a worker reads, packs and writes this many cells per side at a time
 BYTES_PER_PIECE_CELL = 40  # a worker's peak memory per cell of its piece (measured: about 32 bytes)
-STRIP_SOURCE_CELLS = 16_777_216  # explicit levels read the level below in strips of at most this many cells
+PART_SOURCE_CELLS = 16_777_216  # explicit levels read level 0 in parts of at most this many cells
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
 # folder names Windows can't use, whatever their case
@@ -236,6 +238,27 @@ class Store:
                 resampling, info, source_cell(raster, base_grid.crs), base_grid.cell[0]
             )
             mapped = MappedRaster(raster, base_grid, method)
+            _check_numbers(scale, offset)
+            arguments = {
+                "source": _rebuildable(base),
+                "base_kind": base_kind,
+                "crs": _crs_choice(_plain(crs)),
+                "resolution": _plain(resolution),
+                "bounds": None if bounds is None else [float(number) for number in bounds],
+                "bounds_crs": _crs_choice(_plain(bounds_crs)),
+                "resampling": resampling,
+                "band": band,
+                "nodata": _nodata_choice(nodata),
+                "units": units,
+                "vertical_units": vertical_units,
+                "scale": _plain(scale),
+                "offset": _plain(offset),
+                "precision": _plain(precision),
+                "precise": precise,
+                "transform": transform is not None,
+                "label": label,
+            }
+            _check_saveable(arguments)
             description = _unfinished_creation(store_path) if not overwrite else None
             if description is not None:
                 # a create that stopped part-way: finish it with the same settings
@@ -273,25 +296,6 @@ class Store:
                 }
             store = cls(store_path, description)
             store._write_description()
-            arguments = {
-                "source": _rebuildable(base),
-                "base_kind": base_kind,
-                "crs": _plain(crs),
-                "resolution": _plain(resolution),
-                "bounds": None if bounds is None else [float(number) for number in bounds],
-                "bounds_crs": _plain(bounds_crs),
-                "resampling": resampling,
-                "band": band,
-                "nodata": _plain(nodata),
-                "units": units,
-                "vertical_units": vertical_units,
-                "scale": _plain(scale),
-                "offset": _plain(offset),
-                "precision": _plain(precision),
-                "precise": precise,
-                "transform": transform is not None,
-                "label": label,
-            }
             store._add(
                 BASE_KEY,
                 mapped,
@@ -552,6 +556,7 @@ class Store:
             method, resampling_note = choose_resampling(
                 resampling, info, source_cell(raster, self._grid.crs), grid.cell[0]
             )
+            _check_numbers(scale, offset)
             arguments = {
                 "source": _rebuildable(source),
                 "kind": kind,
@@ -566,7 +571,7 @@ class Store:
                 "range": None if range is None else [float(range[0]), float(range[1])],
                 "date": date,
                 "band": band,
-                "nodata": _plain(nodata),
+                "nodata": _nodata_choice(nodata),
                 "units": units,
                 "vertical_units": vertical_units,
                 "scale": _plain(scale),
@@ -576,6 +581,7 @@ class Store:
                 "transform": transform is not None,
                 "label": label,
             }
+            _check_saveable(arguments)
             self._add(
                 key,
                 MappedRaster(raster, grid, method),
@@ -652,8 +658,6 @@ class Store:
         method = info.coarsen if coarsen_method == "auto" else coarsen_method
         if method not in COARSEN_METHODS:
             raise ValueError(f"coarsen must be 'auto' or one of {', '.join(COARSEN_METHODS)}; got {coarsen_method!r}")
-        if not (math.isfinite(scale) and math.isfinite(offset)):
-            raise ValueError(f"scale and offset must be finite, got {scale} and {offset}")
         # check the precision now, before anything is written (pick_scale raises for a bad one)
         pick_scale(np.array([0.0]), kind, precision)
         layer_grid = values.target
@@ -760,21 +764,36 @@ class Store:
             raise
 
     def _swap_in(self, layer: dict[str, Any]) -> None:
-        """Put a rebuilt layer in place of the old one (the folders swap in two quick renames)."""
+        """Put a rebuilt layer in place of the old one (PLAN D24).
+
+        The old folder moves aside, the new one moves in and the description is updated; if any of that fails, the
+        old layer is put back. The old folder is deleted only once the new layer is listed.
+        """
         key = layer["key"]
         staging = self._path / REBUILD_FOLDER / key
-        retired = self._path / REBUILD_FOLDER / f"{key}.old"
-        shutil.rmtree(retired, ignore_errors=True)
-        if (self._path / key).exists():
-            os.replace(self._path / key, retired)
-        os.replace(staging, self._path / key)
+        retired = _unused_path(self._path / REBUILD_FOLDER / f"{key}.old") if (self._path / key).exists() else None
         old_layer = self._layer(key)
+        old_ground = self._description["ground"]
         position = self._description["layers"].index(old_layer)
-        self._description["layers"][position] = layer
-        if self._description["ground"] == key and layer["kind"] != "terrain":
-            self._description["ground"] = None
-        self._write_description()
-        shutil.rmtree(retired, ignore_errors=True)
+        if retired is not None:
+            os.replace(self._path / key, retired)
+        try:
+            os.replace(staging, self._path / key)
+            self._description["layers"][position] = layer
+            if old_ground == key and layer["kind"] != "terrain":
+                self._description["ground"] = None
+            self._write_description()
+        except BaseException:
+            # put the old layer back as it was
+            self._description["layers"][position] = old_layer
+            self._description["ground"] = old_ground
+            if (self._path / key).exists() and not staging.exists():
+                os.replace(self._path / key, staging)
+            if retired is not None:
+                os.replace(retired, self._path / key)
+            raise
+        if retired is not None:
+            shutil.rmtree(retired)
         _remove_if_empty(self._path / REBUILD_FOLDER)
         self._consolidate()
 
@@ -828,13 +847,15 @@ class Store:
         workers: int | None = None,
         sources: dict[str, Any] | None = None,
         transforms: dict[str, ValuesFunction] | None = None,
+        changes: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Rebuild the whole store from its recipes, optionally with a new base resolution.
 
         Every layer is rebuilt onto the new base; a layer at the "base" resolution follows it, and one that chose
-        its own cells keeps them (they must still be a whole multiple or fraction of the base's). The new store is
-        written beside this one (``<path>.rebuild``) and swapped in when it is finished; a rebuild stopped part-way
-        resumes when it is run again.
+        its own cells keeps them (they must still be a whole multiple or fraction of the base's). Every layer's new
+        grid and levels are checked before anything is built. The new store is written beside this one
+        (``<path>.rebuild``) and swapped in when it is finished; only then is the old one deleted (PLAN D24). A
+        rebuild stopped part-way resumes when it is run again.
 
         Parameters
         ----------
@@ -846,15 +867,32 @@ class Store:
             ``{key: source}`` for layers made from arrays (not paths or URLs), which aren't saved in the store.
         transforms : dict, optional
             ``{key: function}`` for layers made with a ``transform`` function, which isn't saved either.
+        changes : dict, optional
+            ``{key: {choice: value}}``: :meth:`add_layer` choices to change for some layers, e.g.
+            ``{"depth": {"levels": [20, 60, 180]}}`` when a new base resolution needs new explicit levels.
 
         Raises
         ------
         ValueError
-            Listing every layer whose source or transform must be given again, before anything is built; or the
-            errors of :meth:`create` and :meth:`add_layer`.
+            Listing every layer whose source or transform must be given again, or whose grid or levels don't fit the
+            new base, before anything is built; or the errors of :meth:`create` and :meth:`add_layer`.
+        TypeError
+            For a choice :meth:`add_layer` doesn't have.
         """
         sources = sources or {}
         transforms = transforms or {}
+        changes = changes or {}
+        new_path = self._path.with_name(self._path.name + ".rebuild")
+        if not self._path.exists() and _finished_base(new_path):
+            # a rebuild stopped between its two renames: the new store is complete, so finish the swap
+            os.replace(new_path, self._path)
+            self._reload()
+            return
+        for key, layer_changes in changes.items():
+            self._layer(key)
+            unknown = sorted(set(layer_changes) - set(LAYER_CHOICES))
+            if unknown:
+                raise TypeError(f"rebuild has no choice {', '.join(unknown)} for {key!r}; see add_layer")
         missing = []
         for layer in self._description["layers"]:
             arguments = layer["recipe"]["arguments"]
@@ -864,11 +902,17 @@ class Store:
                 missing.append(f"{layer['key']!r} needs its transform function again (transforms={{...}})")
         if missing:
             raise ValueError("these layers can't be rebuilt from their recipes: " + "; ".join(missing))
-        new_path = self._path.with_name(self._path.name + ".rebuild")
         base = self._layer(BASE_KEY)
         base_choices = _base_choices(base["recipe"]["arguments"])
         if resolution is not None:
             base_choices["resolution"] = _plain(resolution)
+        layer_choices = {}
+        for layer in self._description["layers"][1:]:
+            layer_choices[layer["key"]] = {
+                **_layer_choices(layer["recipe"]["arguments"]),
+                **changes.get(layer["key"], {}),
+            }
+        self._check_rebuild(base_choices, layer_choices, sources)
         if _finished_base(new_path):
             new_store = Store.open(new_path)
             if _base_choices(new_store._layer(BASE_KEY)["recipe"]["arguments"]) != json.loads(json.dumps(base_choices)):
@@ -896,20 +940,69 @@ class Store:
                 workers=workers,
                 resume=True,
                 replacing=False,
-                **_layer_choices(arguments),
+                **layer_choices[layer["key"]],
             )
         ground = self._description["ground"]
         new_store.set_ground(ground if ground in {layer["key"] for layer in new_store.layers} else None)
-        retired = self._path.with_name(self._path.name + ".old")
-        if retired.exists():
-            _check_deletable(retired)
-            shutil.rmtree(retired)
+        # the old store moves aside under a name nothing else uses, the new one takes its place, then the old one goes
+        retired = _unused_path(self._path.with_name(self._path.name + ".before-rebuild"))
         os.replace(self._path, retired)
-        os.replace(new_path, self._path)
+        try:
+            os.replace(new_path, self._path)
+        except BaseException:
+            os.replace(retired, self._path)
+            raise
+        self._reload()
         shutil.rmtree(retired)
-        rebuilt = Store.open(self._path)
-        self._description = rebuilt._description
-        self._grid = rebuilt._grid
+
+    def _reload(self) -> None:
+        """Read the store's description again from disk."""
+        reopened = Store.open(self._path)
+        self._description = reopened._description
+        self._grid = reopened._grid
+
+    def _check_rebuild(
+        self, base_choices: dict[str, Any], layer_choices: dict[str, dict[str, Any]], sources: dict[str, Any]
+    ) -> None:
+        """Check every layer's grid and levels fit the rebuilt base, without reading any values.
+
+        Raises
+        ------
+        ValueError
+            Listing every layer that wouldn't fit.
+        """
+        base_arguments = self._layer(BASE_KEY)["recipe"]["arguments"]
+        base_raster = open_raster(sources.get(BASE_KEY, base_arguments["source"]), band=base_choices["band"])
+        if base_raster is None:
+            raise ValueError("the base needs its place on Earth: a file, (array, Grid), or an array with a CRS")
+        try:
+            new_base, _ = choose_base_grid(
+                base_raster,
+                crs=base_choices["crs"],
+                resolution=base_choices["resolution"],
+                bounds=base_choices["bounds"],
+                bounds_crs=base_choices["bounds_crs"],
+            )
+        finally:
+            base_raster.close()
+        problems = []
+        for layer in self._description["layers"][1:]:
+            key = layer["key"]
+            choices = layer_choices[key]
+            source = sources.get(key, layer["recipe"]["arguments"]["source"])
+            try:
+                raster = open_raster(source, band=choices["band"])
+                if raster is None:
+                    raster = array_raster(_plain_array(source, new_base), new_base)
+                try:
+                    grid, _ = choose_layer_grid(raster, new_base, resolution=choices["resolution"])
+                    _level_cells(choices["levels"], grid.cell[0])
+                finally:
+                    raster.close()
+            except ValueError as error:
+                problems.append(f"{key!r}: {error}")
+        if problems:
+            raise ValueError("these layers don't fit the rebuilt base: " + "; ".join(problems))
 
     # ------------------------------------------------------------------ changing and checking
     def set_ground(self, key: str | None) -> None:
@@ -946,6 +1039,11 @@ class Store:
             self._description["ground"] = None
         self._write_description()
         shutil.rmtree(self._path / key, ignore_errors=True)
+        # an unfinished rebuild of the layer goes too, so a new layer of the same name never resumes it
+        shutil.rmtree(self._path / BUILD_FOLDER / key, ignore_errors=True)
+        shutil.rmtree(self._path / REBUILD_FOLDER / key, ignore_errors=True)
+        _remove_if_empty(self._path / BUILD_FOLDER)
+        _remove_if_empty(self._path / REBUILD_FOLDER)
         # the consolidated metadata listed the deleted arrays: refresh it
         self._consolidate()
 
@@ -1098,7 +1196,8 @@ class Store:
     def _write_description(self) -> None:
         """Write ``zarrscape.json`` with a new build number (atomically) and refresh Zarr's consolidated metadata."""
         self._description["build"] = _new_build()
-        text = json.dumps(self._description, indent=1)
+        # allow_nan=False: NaN isn't JSON, and the viewer's JSON.parse would refuse the whole file
+        text = json.dumps(self._description, indent=1, allow_nan=False)
         temporary = self._path / (DESCRIPTION_FILE + ".tmp")
         temporary.write_text(text, encoding="utf-8")
         os.replace(temporary, self._path / DESCRIPTION_FILE)
@@ -1121,6 +1220,7 @@ class _PieceScan:
     valid_cells: int
     sample: NDArray[np.float64]
     classes: set[float]
+    fingerprint: str = ""  # a hash of the piece's values, so a resumed build notices any changed value
 
 
 class _LayerBuilder:
@@ -1169,6 +1269,7 @@ class _LayerBuilder:
         self.compression_level = store._description["compression_level"]
         self.build_folder = store.path / BUILD_FOLDER / key
         self.class_values: list[float] = []
+        self.fingerprints: list[str] = []
         self.progress_lock = threading.Lock()
         # each level's cells, as a whole multiple of level 0's: 1, 2, 4, ... (auto) or the user's list
         self.explicit_levels = level_cells is not None
@@ -1264,6 +1365,7 @@ class _LayerBuilder:
             "shard_size": self.shard_size,
             "piece_size": self.piece_size,
             "compression_level": self.compression_level,
+            "folder": self.folder,
         }
         if resume and settings_file.is_file():
             if json.loads(settings_file.read_text(encoding="utf-8")) != json.loads(json.dumps(settings)):
@@ -1298,6 +1400,7 @@ class _LayerBuilder:
             "classes": class_values,
             "scale": scale,
             "offset": offset,
+            "fingerprints": self.fingerprints,
         }
         scan_file = self.build_folder / "scan.json"
         if fresh or not scan_file.is_file():
@@ -1336,9 +1439,10 @@ class _LayerBuilder:
             block = self.prepare(np.asarray(self.values[rows, cols]))
             if np.isinf(block).any():
                 raise ValueError(f"layer {self.key!r} contains infinity; use NaN or nodata for no data")
+            fingerprint = hashlib.blake2b(np.ascontiguousarray(block).data, digest_size=16).hexdigest()
             with_data = block[np.isfinite(block)]
             if with_data.size == 0:
-                return _PieceScan(math.inf, -math.inf, 0, np.array([], dtype=np.float64), set())
+                return _PieceScan(math.inf, -math.inf, 0, np.array([], dtype=np.float64), set(), fingerprint)
             classes: set[float] = set()
             if categorical:
                 not_whole = with_data[with_data != np.round(with_data)]
@@ -1353,7 +1457,9 @@ class _LayerBuilder:
             generator = np.random.default_rng([rows.start, cols.start])
             take = min(with_data.size, max(1, math.ceil(with_data.size * share)))
             sample = generator.choice(with_data, size=take, replace=False)
-            return _PieceScan(float(with_data.min()), float(with_data.max()), int(with_data.size), sample, classes)
+            return _PieceScan(
+                float(with_data.min()), float(with_data.max()), int(with_data.size), sample, classes, fingerprint
+            )
 
         pieces = [
             piece
@@ -1361,6 +1467,7 @@ class _LayerBuilder:
             for piece in _pieces(shard, self.piece_size)
         ]
         found = _in_parallel(self.workers, scan_piece, pieces, threading.Event())
+        self.fingerprints = [piece.fingerprint for piece in found]
         valid_cells = sum(piece.valid_cells for piece in found)
         if valid_cells == 0:
             return math.nan, math.nan, np.array([], dtype=np.float64), 0, []
@@ -1500,7 +1607,8 @@ class _LayerBuilder:
     def _write_explicit_level(self, root: zarr.Group, number: int, path: str, scale: float, offset: float) -> None:
         """Write one level of an explicit list: each cell the ``coarsen`` of its whole group of level-0 cells.
 
-        Each piece reads level 0's full-precision values in strips, so memory stays bounded for any factor.
+        Each piece reads level 0's full-precision values in square parts of at most ``PART_SOURCE_CELLS`` cells, so
+        memory stays bounded for any factor.
         """
         display = _get_array(root, path)
         full = self._temporary(0, self.shapes[0])
@@ -1516,11 +1624,16 @@ class _LayerBuilder:
                 if piece_name in done or not self._piece_has_data(number, rows, cols):
                     continue
                 block = np.full((rows.stop - rows.start, cols.stop - cols.start), np.nan)
-                strip = max(1, STRIP_SOURCE_CELLS // (factor * factor * (cols.stop - cols.start)))
-                for start in range(rows.start, rows.stop, strip):
-                    end = min(start + strip, rows.stop)
-                    source = full[start * factor : end * factor, cols.start * factor : cols.stop * factor]
-                    block[start - rows.start : end - rows.start] = coarsen(source, self.method, factor)
+                side = max(1, math.isqrt(PART_SOURCE_CELLS // (factor * factor)))  # coarse cells per part side
+                for row_start in range(rows.start, rows.stop, side):
+                    row_stop = min(row_start + side, rows.stop)
+                    for col_start in range(cols.start, cols.stop, side):
+                        col_stop = min(col_start + side, cols.stop)
+                        source = full[row_start * factor : row_stop * factor, col_start * factor : col_stop * factor]
+                        block[
+                            row_start - rows.start : row_stop - rows.start,
+                            col_start - cols.start : col_stop - cols.start,
+                        ] = coarsen(source, self.method, factor)
                 display[rows, cols] = pack(block, scale, offset)
                 _sync(self._shard_file(path, rows, cols))
                 self._mark_done(piece_name)
@@ -1689,7 +1802,11 @@ def _plain_array(source: Any, base_grid: Grid) -> Values:
 
 
 def _set_nodata(raster: Raster, nodata: Any) -> None:
-    """Apply the user's nodata choice to a raster: "file" keeps its own, None means none, a number replaces it."""
+    """Apply the user's nodata choice to a raster: "file" keeps its own, None means none, a number replaces it.
+
+    A float value is rounded to the raster's own type (so -9999.9 matches float32 cells), and NaN means none (NaN is
+    always no data).
+    """
     if isinstance(nodata, str):
         if nodata != "file":
             raise ValueError(f"nodata must be 'file', a number or None; got {nodata!r}")
@@ -1697,14 +1814,71 @@ def _set_nodata(raster: Raster, nodata: Any) -> None:
         raster.nodata = None if nodata is None else float(_plain(nodata))
     if not (np.issubdtype(raster.dtype, np.floating) or np.issubdtype(raster.dtype, np.integer)):
         raise ValueError(f"layer values must be numbers, got {raster.dtype}")
+    if raster.nodata is not None and math.isnan(raster.nodata):
+        raster.nodata = None
     _check_nodata(raster.nodata, raster.dtype)
+    if raster.nodata is not None and np.issubdtype(raster.dtype, np.floating):
+        raster.nodata = float(np.asarray(raster.nodata).astype(raster.dtype))
 
 
 def _rebuildable(source: Any) -> str | None:
-    """Keep the source for the recipe if it is a path or URL (anything else can't be saved; it is given again)."""
-    if isinstance(source, str | Path):
-        return str(source)
-    return None
+    """Keep the source for the recipe if it is a path or URL (anything else can't be saved; it is given again).
+
+    A local path is kept as a full path, so a rebuild from another folder still finds the same file.
+    """
+    if not isinstance(source, str | Path):
+        return None
+    text = str(source)
+    if "://" in text or text.startswith("/vsi") or not Path(text).exists():
+        return text
+    return str(Path(text).resolve())
+
+
+def _nodata_choice(nodata: Any) -> Any:
+    """Keep a nodata choice as JSON can hold it ("file", a number, or None; NaN is the same as None)."""
+    nodata = _plain(nodata)
+    if isinstance(nodata, float) and math.isnan(nodata):
+        return None
+    return nodata
+
+
+def _crs_choice(crs: Any) -> Any:
+    """Keep a CRS choice as JSON can hold it: words and EPSG codes as they are, CRS objects as WKT."""
+    if crs is None or isinstance(crs, str | int):
+        return crs
+    return CRS.from_user_input(crs).to_wkt()
+
+
+def _check_numbers(scale: Any, offset: Any) -> None:
+    """Check scale and offset are finite numbers."""
+    if not (math.isfinite(_plain(scale)) and math.isfinite(_plain(offset))):
+        raise ValueError(f"scale and offset must be finite, got {scale} and {offset}")
+
+
+def _check_saveable(arguments: dict[str, Any]) -> None:
+    """Check a recipe's choices can be saved in zarrscape.json, before anything is built.
+
+    Raises
+    ------
+    ValueError
+        For a choice JSON can't hold (e.g. an object, or NaN).
+    """
+    try:
+        json.dumps(arguments, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"a choice can't be saved in the store's recipe ({error}); pass plain numbers and text"
+        ) from error
+
+
+def _unused_path(path: Path) -> Path:
+    """Find a path that doesn't exist yet: ``path`` itself, else ``path-2``, ``path-3``, ..."""
+    candidate = path
+    number = 2
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}-{number}")
+        number += 1
+    return candidate
 
 
 def _check_nodata(nodata: float | None, dtype: np.dtype[Any]) -> None:
@@ -1746,9 +1920,14 @@ def _unfinished_creation(store_path: Path) -> dict[str, Any] | None:
 
 
 def _check_deletable(store_path: Path) -> None:
-    """Allow ``overwrite`` to delete only a zarrscape store or an empty folder, never anything else."""
-    if store_path.is_dir() and ((store_path / DESCRIPTION_FILE).is_file() or not any(store_path.iterdir())):
-        return
+    """Allow ``overwrite`` to delete only a zarrscape store or an empty folder, never anything else.
+
+    A folder holding only an empty Zarr group counts as empty: a create stopped in its first moment leaves one.
+    """
+    if store_path.is_dir():
+        contents = {entry.name for entry in store_path.iterdir()}
+        if DESCRIPTION_FILE in contents or contents <= {"zarr.json"}:
+            return
     raise ValueError(f"{store_path} isn't a zarrscape store, so it won't be deleted; choose another path")
 
 

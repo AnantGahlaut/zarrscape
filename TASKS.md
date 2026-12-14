@@ -269,7 +269,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 - **Resumable:** finished pieces are skipped on a rerun (`resume=True`), as in WP3; the recipe records the source
   file's size and modification time, so a changed file is never resumed.
 - The explicit `levels` list (moved from WP3, QUESTIONS Q6): cell sizes that are whole multiples of level 0's,
-  each built from the finest earlier level that divides it.
+  each built from level 0's full-precision values (exact for every method; read in parts of at most 16 M cells).
 - Categorical files: read the GDAL colour table and category names when present into `classes`.
 - `phase-mean` going coarser isn't a GDAL method: reproject cos(phase) and sin(phase) with `average`, then take
   the angle (atan2).
