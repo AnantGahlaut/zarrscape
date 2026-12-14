@@ -73,3 +73,54 @@ History: before the first push, older local commit messages were reworded to dro
 bundle of the old history is kept outside the repo.
 
 Try it: `.venv\Scripts\zarrscape --version` · `.venv\Scripts\python -m pytest` · the Actions tab on GitHub.
+
+## 2026-12-13 · WP1 kinds.py + pyramid.py · ✅
+Built:
+- `src/zarrscape/kinds.py`:
+  - the approved kinds table (`KindInfo`: zoom-level math, mapping finer / coarser, colours, units, int16 step, fixed
+    colour range);
+  - `kind_info` (an unknown kind is an error);
+  - `nice_step`;
+  - `pick_scale`: auto-fit with a warning when a default can't fit; a step the user chose that can't fit is an error;
+    offsets on the step; never finer than float64 resolves.
+- `src/zarrscape/pyramid.py`:
+  - `coarsen` with mean / median / min / max / mode / nearest / phase-mean, worked in strips of rows;
+  - `coarser_shape`, `level_shapes`, `blocks`;
+  - `pack` / `unpack` (int16, never clips, refuses bad scales);
+  - `stats`.
+
+Tests: 115 passed (106 tests + 9 doctests), coverage 100 %. Among them:
+- test_the_kinds_table_matches_the_approved_defaults;
+- test_an_unknown_kind_is_an_error_naming_the_valid_kinds;
+- test_a_default_step_that_cannot_fit_auto_fits_with_a_warning;
+- test_a_step_the_user_chose_that_cannot_fit_is_an_error;
+- test_values_on_the_step_come_back_exactly;
+- test_a_range_that_exactly_fills_the_codes_is_accepted;
+- test_each_method_ignores_no_data_in_a_group;
+- test_a_group_with_no_data_at_all_stays_no_data;
+- test_odd_rows_and_columns_make_half_groups_at_the_edges;
+- test_mode_tie_goes_to_the_smaller_class;
+- test_nearest_skips_no_data_in_reading_order;
+- test_phase_mean_averages_across_the_wrap;
+- test_block_by_block_equals_the_whole_level_at_once (3000 x 2500 and 1001 x 777, every method);
+- test_pack_refuses_values_that_do_not_fit_instead_of_clipping;
+- test_pack_refuses_infinity_and_a_bad_scale_or_offset.
+
+CI: https://github.com/AnantGahlaut/zarrscape/actions/runs/49208949250, green on every job.
+
+Review: a fresh reviewer found 4 bugs and 6 smaller items, all fixed:
+- step rounding broke for tiny steps;
+- offsets weren't on the step (0 came back as -0.00005);
+- a range that exactly fills the codes was refused;
+- NaN or infinite scales and offsets got through;
+- huge values overflowed;
+- infinity inside coarsening;
+- memory: a 16,384-cell block would peak at 6-13 GB. Strips bring it to about 1.3-1.9 GB (upper bound), and the
+  median dropped from ~70 s to ~22 s per block;
+- tests that checked less than their names;
+- TASKS.md A4 didn't match the code. It now does (QUESTIONS.md Q4);
+- `coarsen_blockwise` (test-only) moved into the tests;
+- `level_shapes`' unused parameter (a 0 looped forever) removed.
+
+Try it:
+`.venv\Scripts\python -c "from zarrscape.pyramid import coarsen; print(coarsen([[41, 41], [11, 52]], 'mode'))"`
