@@ -4,7 +4,7 @@ The design and the reasons are in `PLAN.md`; the rules are in `CLAUDE.md`. This 
 what order, and how to know it's done**. Status: ⬜ not started · 🟨 in progress (date) · ✅ done (date) · ⛔ blocked
 (see QUESTIONS.md).
 
-Target: v0.1.0 ready to release around **Jan 3, 2027**. Anant checks in at the milestones (M1–M5).
+Target: v0.1.0 ready to release around **Jan 5, 2027**. Anant checks in at the milestones (M1–M5).
 
 ---
 
@@ -53,13 +53,18 @@ class Store:
     def open(cls, path) -> "Store"
     def add_layer(self, key, source, *, kind="continuous", resolution="base", resampling="auto", coarsen="auto",
                   levels="auto", classes=None, colormap=None, range=None, date=None, band=1, nodata="file",
-                  units="file", scale=1.0, offset=0.0, transform=None, label=None, workers=None, resume=True) -> None
+                  units="file", scale=1.0, offset=0.0, precision="auto", precise=True, transform=None, label=None,
+                  workers=None, resume=True) -> None
+        # source: a path / URL GDAL can open, a Zarr array path ("data.zarr/sst"), a zarr.Array, an xarray DataArray
+        # (2D, with a CRS), or (array, Grid). precision: "auto" or the int16 step to use (e.g. 0.01).
+        # precise: keep a full-precision copy of level 0 in the source's own dtype (PLAN D14)
     def set_ground(self, key) -> None
     def rebuild(self, *, resolution=None, workers=None) -> None       # every layer from its recipe
     def rebuild_layer(self, key, **changes) -> None                   # one layer, with changed choices
     def remove_layer(self, key) -> None
     def describe(self) -> str                                         # readable table
-    def read(self, key, level=0, window=None) -> np.ndarray            # float32, NaN = no data
+    def read(self, key, level=0, window=None, precise=False) -> np.ndarray   # NaN = no data; precise=True reads the
+                                                                      # full-precision copy (its own dtype, level 0)
     def validate(self) -> list[str]                                   # problems found (empty list = valid)
     # properties: path, grid (the base grid), ground, layers (list of layer dicts as in A3), build
 ```
@@ -89,11 +94,14 @@ class Store:
       "recipe": {"source": "dem.tif", "band": 1, "crs": "auto -> EPSG:32611", "resolution": "native",
                  "resampling": "bilinear", "coarsen": "mean", "nodata": -9999, "scale": 1.0, "offset": 0.0},
       "levels": [{"path": "base/0", "cell": 3.0, "shape": [5515, 5059]},
-                 {"path": "base/1", "cell": 6.0, "shape": [2758, 2530]}]
+                 {"path": "base/1", "cell": 6.0, "shape": [2758, 2530]}],
+      "precise": {"path": "base/precise", "dtype": "float64", "cell": 3.0, "shape": [5515, 5059]}
     }
   ]
 }
 ```
+- `precise` is null when the layer has no full-precision copy. It is sharded like the display levels (256 x 256 tiles,
+  64 x 64 per shard, gzip), so the viewer can read one cell's exact value with two range requests.
 - `classes` (categorical only): `[{"value": 41, "name": "Deciduous forest", "color": "#68ab5f"}, ...]`.
 - Every array has the same origin as the base grid. Tile size 256 x 256, shard 64 x 64 tiles (16,384 cells),
   shard key `"<path>/c/<shard_row>/<shard_col>"`, sharding index at the end (`offset`, `nbytes` as uint64 per tile,
@@ -111,8 +119,12 @@ class Store:
 - `phase` (phase-mean, bilinear, average, cyclic, rad, 0.0001);
 - `categorical` (mode, nearest, mode, classes, None, 1).
 
-`pick_scale(values, kind)` picks an int16 scale and offset that fit the data's range with the best precision;
-when the precision would be worse than the kind's default, it warns once.
+`kind_info(kind)` raises `ValueError` for an unknown kind, naming the valid kinds (PLAN D15).
+`pick_scale(values, kind, precision="auto")` picks an int16 scale and offset that fit the data's range:
+- with `"auto"`, the kind's default step (or the finest step that fits when the kind has none); if the default step
+  can't fit the range, it uses the finest step that does and **warns once**;
+- with a number the user set, it uses exactly that step and **raises `ValueError`** if the data doesn't fit;
+- values are never clipped or dropped silently (PLAN D15).
 
 ---
 
@@ -170,13 +182,21 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 - `kinds.py`: `KINDS`, `kind_info(kind)` (unknown kinds fall back to `continuous`), `pick_scale(values, kind)` (A4).
 - `pyramid.py`:
   - `coarsen(block, how)`: 2 x 2 → 1, ignoring NaN, for every `coarsen` method in A2. Phase-mean = the angle of the
-    mean of exp(i·phase). Mode on integers.
+    mean of exp(i·phase). Mode on integers: ties go to the smaller value. Nearest: the first cell of the group
+    that has data, top-left first (PLAN D16).
   - `pack(values, scale, offset)` and `unpack(...)`: float → int16 with -32768 = no data; -32767 is never written.
+    `pack` raises `ValueError` when a finite value doesn't fit (never clips).
   - `stats(values)`: p2, p98, min, max, valid_fraction.
   - Coarsening must work **block-wise**: a function that turns one finer shard-sized block (16,384² or smaller at
     the edges) into its quarter of the coarser level. The builder (WP3–4) never needs a whole level in memory.
-- **Done when:** tests cover every method with NaN and all-NaN blocks, odd edge sizes, pack/unpack round trips at
-  the chosen precision, and block-wise coarsening equal to whole-array coarsening on a 3,000 x 2,500 array.
+- **Done when:** tests cover:
+  - every method with NaN and all-NaN blocks, and odd edge sizes;
+  - mode ties, and nearest skipping no-data;
+  - phase-mean across the ±π wrap;
+  - pack/unpack round trips at the chosen precision, and pack raising on out-of-range values;
+  - pick_scale: auto (warning when the default doesn't fit) and a user step (error when it doesn't fit);
+  - kind_info raising on an unknown kind;
+  - block-wise coarsening equal to whole-array coarsening on a 3,000 x 2,500 array.
 
 ### WP2. grid.py
 - Everything in A1.
@@ -202,6 +222,8 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   - tests write a store, reopen it, `read()` returns the input within the int16 precision, and `validate()` is
     empty;
   - plain `zarr.open_group(path)` reads every level;
+  - the precise copy keeps a float64 input exactly (`read(precise=True)` is bit-identical), and `precise=False`
+    writes none;
   - `xarray.open_zarr(path, group="base/0")` works;
   - a test reads one tile's bytes straight from a shard file using only the A3 rules (offset, nbytes, gzip),
     which is the way the viewer will.
@@ -219,6 +241,9 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 - **Resumable:** a shard written completely is skipped on a rerun (`resume=True`). A crash mid-shard must not leave
   a shard that looks complete; write to a temp name, then rename.
 - Categorical files: read the GDAL colour table and category names when present into `classes`.
+- **Existing Zarr data (PLAN D17):** a Zarr array path, a `zarr.Array`, or a 2D xarray `DataArray` with a CRS
+  (rioxarray-style `spatial_ref`, or CF `grid_mapping`) as `source`, read block-wise like a file; float64
+  stays float64 in the precise copy.
 - Records the recipe in zarrscape.json; `rebuild` / `rebuild_layer` re-run recipes.
 - **Done when:** tests cover:
   - a small DEM in EPSG:4326 → auto UTM, with sensible cells;
@@ -226,6 +251,8 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   - a categorical GeoTIFF with a colour table → classes;
   - feet → metres;
   - a resume after a killed build gives a store identical to an uninterrupted one;
+  - a float64 Zarr array and a float64 xarray DataArray as sources: display tiles within the int16 step, and
+    the precise copy bit-identical;
   - a **slow test**: a ~20 GB synthetic GeoTIFF (made by a test helper, e.g. a VRT or a windowed write) builds
     with peak memory under 2 GB (measure it), and the time is reported in PROGRESS.md.
 
@@ -308,6 +335,8 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
   legend and info box (bottom-right).
 - Resolution: auto, or forced (WP7) per the menu; the info box shows "colour X m · terrain Y m · auto|forced".
 - Exaggeration slider; the default comes from the relief (flat sites get more).
+- **Value readout:** tap or click a cell to show its exact value (from the precise copy: two range requests),
+  units, the cell's coordinates and the layer; it falls back to the display value when there is no precise copy.
 - Full-screen button; portrait / landscape layouts; touch-sized buttons.
 - **Done when** a headless check (`tests/viewer/check_interface.js`) on the synthetic store covers:
   - every layer and date draws;
@@ -315,6 +344,7 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
   - the split view is linked (dragging one side turns the shared camera);
   - forced resolution changes the drawn cell size;
   - the slider changes the heights;
+  - tapping a cell shows its exact float64 value (it matches the source to all digits);
   - portrait and landscape layouts;
   - no console errors.
 
