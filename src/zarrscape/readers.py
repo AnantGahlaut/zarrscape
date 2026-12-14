@@ -44,6 +44,7 @@ VALUE_PRESERVING = frozenset({"nearest", "mode", "min", "max", "med", "q1", "q3"
 FOOT = 0.3048
 US_SURVEY_FOOT = 1200 / 3937
 METRE_WORDS = ("m", "metre", "meter", "metres", "meters")
+DECIMETRE_WORDS = ("dm", "decimetre", "decimeter", "decimetres", "decimeters")
 CENTIMETRE_WORDS = ("cm", "centimetre", "centimeter", "centimetres", "centimeters")
 MILLIMETRE_WORDS = ("mm", "millimetre", "millimeter", "millimetres", "millimeters")
 FOOT_WORDS = ("ft", "foot", "feet", "ftus")
@@ -115,15 +116,26 @@ def open_raster(source: Any, *, band: int = 1) -> Raster | None:
     if isinstance(source, tuple) and len(source) == 2 and isinstance(source[1], Grid):
         return array_raster(source[0], source[1])
     if isinstance(source, str | Path):
-        path = Path(source)
-        if path.is_dir() and ((path / "zarr.json").is_file() or (path / ".zarray").is_file()):
-            return _zarr_path_raster(path)
-        return _gdal_raster(str(source), band)
+        return open_file(source, band=band)
     if isinstance(source, zarr.Array):
         return _zarr_raster(source, _parent_group(source), str(source.path or "zarr array"), required=False)
     if type(source).__name__ == "DataArray" and type(source).__module__.startswith("xarray"):
         return _xarray_raster(source)
     return None
+
+
+def open_file(source: str | Path, *, band: int = 1) -> Raster:
+    """Open a path or URL as a :class:`Raster`: a Zarr array's folder, or anything GDAL opens.
+
+    Raises
+    ------
+    ValueError
+        As in :func:`open_raster`.
+    """
+    path = Path(source)
+    if path.is_dir() and ((path / "zarr.json").is_file() or (path / ".zarray").is_file()):
+        return _zarr_path_raster(path)
+    return _gdal_raster(str(source), band)
 
 
 def _gdal_raster(path: str, band: int) -> Raster:
@@ -402,6 +414,8 @@ def unit_metres(text: str) -> float | None:
     first = words[0]
     if first in METRE_WORDS:
         return 1.0
+    if first in DECIMETRE_WORDS:
+        return 0.1
     if first in CENTIMETRE_WORDS:
         return 0.01
     if first in MILLIMETRE_WORDS:
@@ -421,7 +435,7 @@ def height_factor(raster: Raster, vertical_units: str) -> tuple[float, str]:
         For a ``vertical_units`` zarrscape doesn't recognise; a unit tag it doesn't recognise (and no vertical CRS);
         or no stated unit at all on a map in feet (a DEM in feet read as metres would be 3.28 times too tall).
     """
-    choices = "'m', 'ft', 'us-ft', 'cm' or 'mm'"
+    choices = "'m', 'ft', 'us-ft', 'dm', 'cm' or 'mm'"
     if vertical_units != "file":
         factor = unit_metres(vertical_units)
         if factor is None:

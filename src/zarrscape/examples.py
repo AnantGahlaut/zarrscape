@@ -4,14 +4,20 @@
   model's error, and land cover (PLAN D26).
 - :func:`giant_scene_server` serves a 1,000 km x 1,000 km scene at 1 cm (20 pyramid levels) in the exact store
   format, making every tile when it is asked for: a test tool for the viewer's tile engine.
+- :func:`banner_summit` builds Banner Summit, Idaho, from public LiDAR and satellite data (PLAN D27).
 """
 
 import functools
 import gzip
+import hashlib
 import json
 import math
+import os
 import re
+import shutil
+import sys
 import threading
+import urllib.request
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,8 +29,10 @@ from numpy.typing import NDArray
 from zarr.codecs import GzipCodec
 from zarr.core.buffer import default_buffer_prototype
 
+from zarrscape import __version__
 from zarrscape.grid import Grid
 from zarrscape.pyramid import NO_DATA, TILE_SIZE, level_shapes, pack
+from zarrscape.readers import MappedRaster, layer_grid, open_file
 from zarrscape.store import DESCRIPTION_FILE, FORMAT_VERSION, Store
 
 # the synthetic site: made up, at real UTM 11N coordinates in the mountains of central Idaho
@@ -567,3 +575,224 @@ def _parse_range(header: str | None, length: int) -> tuple[int, int] | None:
     if start >= length or stop <= start:
         return None
     return start, stop
+
+
+# ---------------------------------------------------------------------- Banner Summit, Idaho
+# a small bundle of public data, attached to a GitHub Release (PLAN D27); its README lists the sources and citations
+BANNER_RELEASE = "https://github.com/AnantGahlaut/snow-depth-agu2026/releases/download/banner-summit-data-v1/"
+BANNER_FILES = {
+    "banner_summit_dem_3m_dm.tif": "49fce9a2df70a55a5f13feeec277125f7d65ba8c6b6d30e4b46556166dfd4862",
+    "banner_summit_snow_depth_2021-03-15_3m_mm.tif": "89f856e84ebb756c0e0e8d347324100291633c43938226beaf06bfd918607284",
+    "banner_summit_landsat8_2021-03-16_30m.tif": "01e6ce056e4c613a2440372bc4ff977d861e5f20de3dfb4faf206e19cfdd28a6",
+    "banner_summit_naip_2021_nir_3m.tif": "660f1ac71e3c7bf8b6a04e31cb0569712a409ea83ddd365a1f176c0aecff3bf9",
+    "banner_summit_naip_2021_rgb_3m.tif": "8ef8580cc2023bb5e079f04782daf54872993225fddaa4c7bd8427c3c971015e",
+}
+BANNER_FOLDER = "banner_summit_v1"
+# Sentinel-2, 14 March 2021 (one day before the LiDAR flight), read straight from the public archive on AWS
+BANNER_SENTINEL_2 = (
+    "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/11/T/PK/2021/3/S2A_11TPK_20210314_1_L2A/"
+)
+BANNER_SNOW_LEVELS = [3, 6, 15, 30, 60, 99]  # the AGU page's levels for the 3 m LiDAR
+LANDSAT_SCALE = 0.0000275  # Landsat Collection 2 surface reflectance = value x scale + offset
+LANDSAT_OFFSET = -0.2
+SENTINEL_SCALE = 0.0001  # Sentinel-2 L2A surface reflectance = value x scale (2021 scenes have no offset)
+
+
+def banner_summit(
+    path: str | Path,
+    *,
+    data_folder: str | Path | None = None,
+    sentinel: bool = True,
+    overwrite: bool = False,
+    workers: int | None = None,
+) -> Store:
+    """Build Banner Summit, Idaho: LiDAR terrain and snow depth with satellite snow maps (PLAN D27, D28).
+
+    Layers:
+
+    - ``base``: bare-earth elevation from airborne LiDAR, 3 m;
+    - ``snow_depth@2021-03-15``: LiDAR snow depth, 3 m, with levels 3 / 6 / 15 / 30 / 60 / 99 m;
+    - ``snow_index_landsat8@2021-03-16``: the normalised difference snow index (NDSI), 30 m;
+    - ``near_infrared_naip``: NAIP aerial near-infrared, September 2021, 3 m;
+    - with ``sentinel``: ``snow_index_sentinel2@2021-03-14`` and ``near_infrared_sentinel2@2021-03-14``, 9 m.
+
+    The bundle (about 90 MB) is downloaded once into zarrscape's cache folder (see :func:`download_banner_data`);
+    Sentinel-2 is read from the public archive on AWS, only the window over Banner.
+
+    Parameters
+    ----------
+    path : str or Path
+        Where to write the store.
+    data_folder : str or Path, optional
+        A folder that already holds the bundle's files; default: download them (once).
+    sentinel : bool, default True
+        Add the Sentinel-2 layers (needs the internet).
+    overwrite : bool, default False
+        Replace an existing store at ``path``.
+    workers : int, optional
+        As in :meth:`zarrscape.Store.add_layer`.
+
+    Returns
+    -------
+    Store
+    """
+    folder = Path(data_folder) if data_folder is not None else download_banner_data()
+    store = Store.create(
+        path,
+        folder / "banner_summit_dem_3m_dm.tif",
+        title="Banner Summit, Idaho",
+        label="Elevation (LiDAR)",
+        # the files hold whole decimetres and millimetres, which the display tiles keep exactly: no copy needed
+        precise=False,
+        overwrite=overwrite,
+        workers=workers,
+    )
+    store.add_layer(
+        "snow_depth",
+        folder / "banner_summit_snow_depth_2021-03-15_3m_mm.tif",
+        date="2021-03-15",
+        scale=0.001,
+        units="m",
+        precision=0.001,
+        levels=BANNER_SNOW_LEVELS,
+        label="Snow depth (LiDAR)",
+        precise=False,
+        workers=workers,
+    )
+    landsat = folder / "banner_summit_landsat8_2021-03-16_30m.tif"
+    snow_index, grid = _snow_index(store.grid, (landsat, 2), (landsat, 5), LANDSAT_SCALE, LANDSAT_OFFSET)
+    _add_snow_index(store, "snow_index_landsat8", "2021-03-16", "Snow index (Landsat 8)", snow_index, grid, workers)
+    store.add_layer(
+        "near_infrared_naip",
+        folder / "banner_summit_naip_2021_nir_3m.tif",
+        units="0-255",
+        precision=1,
+        colormap="greys",
+        label="Near-infrared (NAIP, Sep 2021)",
+        precise=False,
+        workers=workers,
+    )
+    if sentinel:
+        snow_index, grid = _snow_index(
+            store.grid, (BANNER_SENTINEL_2 + "B03.tif", 1), (BANNER_SENTINEL_2 + "B11.tif", 1), SENTINEL_SCALE, 0.0
+        )
+        _add_snow_index(
+            store, "snow_index_sentinel2", "2021-03-14", "Snow index (Sentinel-2)", snow_index, grid, workers
+        )
+        store.add_layer(
+            "near_infrared_sentinel2",
+            BANNER_SENTINEL_2 + "B08.tif",
+            date="2021-03-14",
+            resolution="native",
+            scale=SENTINEL_SCALE,
+            units="reflectance",
+            precision=0.0001,
+            colormap="greys",
+            label="Near-infrared (Sentinel-2)",
+            precise=False,
+            workers=workers,
+        )
+    return store
+
+
+def _snow_index(
+    base: Grid,
+    green: tuple[str | Path, int],
+    shortwave_infrared: tuple[str | Path, int],
+    scale: float,
+    offset: float,
+) -> tuple[NDArray[np.float64], Grid]:
+    """Compute the snow index NDSI = (green - SWIR) / (green + SWIR) of reflectances, on the base at its "native" cells.
+
+    Snow is bright in green and dark in shortwave infrared, so NDSI above about 0.4 means snow. Cells where either
+    reflectance isn't positive have no index.
+    """
+    rasters = [open_file(source, band=band) for source, band in (green, shortwave_infrared)]
+    try:
+        grid, _ = layer_grid(rasters[0], base, resolution="native")
+        # averaged onto the grid: no data (0 in these files) becomes NaN
+        reflectances = [MappedRaster(raster, grid, "average")[:, :] * scale + offset for raster in rasters]
+    finally:
+        for raster in rasters:
+            raster.close()
+    green_reflectance, infrared_reflectance = reflectances
+    # only where both reflectances are positive (very dark cells can come out slightly below 0): then it is -1 to 1
+    measurable = (green_reflectance > 0) & (infrared_reflectance > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (green_reflectance - infrared_reflectance) / (green_reflectance + infrared_reflectance)
+    snow_index = np.where(measurable, ratio, np.nan)
+    return snow_index, grid
+
+
+def _add_snow_index(
+    store: Store, key: str, day: str, label: str, values: NDArray[np.float64], grid: Grid, workers: int | None
+) -> None:
+    """Add a snow-index layer on its own grid (which already lines up with the base)."""
+    store.add_layer(
+        key,
+        (values, grid),
+        date=day,
+        resolution="native",
+        units="NDSI",
+        precision=0.001,
+        range=(-1.0, 1.0),
+        colormap="greys",
+        label=label,
+        precise=False,
+        workers=workers,
+    )
+
+
+def download_banner_data(cache: str | Path | None = None) -> Path:
+    """Download the Banner Summit bundle once (about 90 MB) and return its folder.
+
+    Files already there with the right SHA-256 checksum are kept, so this is quick after the first time. Each file
+    is downloaded to a ``.part`` file and renamed only once its checksum matches.
+
+    Parameters
+    ----------
+    cache : str or Path, optional
+        Where to keep it; default: the ``ZARRSCAPE_CACHE`` environment variable, else the system's cache folder.
+
+    Raises
+    ------
+    ValueError
+        If a downloaded file doesn't match its checksum.
+    """
+    folder = (Path(cache) if cache is not None else cache_folder()) / BANNER_FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    opener = urllib.request.build_opener()
+    for name, checksum in BANNER_FILES.items():
+        target = folder / name
+        if target.is_file() and _sha256(target) == checksum:
+            continue
+        partial = target.with_name(name + ".part")
+        request = urllib.request.Request(BANNER_RELEASE + name, headers={"User-Agent": f"zarrscape/{__version__}"})
+        with opener.open(request, timeout=60) as answer, partial.open("wb") as file:
+            shutil.copyfileobj(answer, file, length=1 << 20)
+        if _sha256(partial) != checksum:
+            partial.unlink()
+            raise ValueError(f"{name} from {BANNER_RELEASE} doesn't match its checksum; try again")
+        os.replace(partial, target)
+    return folder
+
+
+def cache_folder() -> Path:
+    """Find zarrscape's cache folder: ``ZARRSCAPE_CACHE`` if set, else the system's usual place for caches."""
+    chosen = os.environ.get("ZARRSCAPE_CACHE")
+    if chosen:
+        return Path(chosen)
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "zarrscape" / "Cache"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "zarrscape"
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "zarrscape"
+
+
+def _sha256(path: Path) -> str:
+    """Compute a file's SHA-256 checksum."""
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()

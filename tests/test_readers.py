@@ -588,66 +588,12 @@ def test_a_build_from_a_file_killed_part_way_resumes_to_the_same_store_and_a_cha
         Store.open(second_path).add_layer("again", dem_in_degrees, workers=1)
 
 
-RANGE_SERVER = """
-import http.server
-import os
-import sys
-
-
-class RangeRequests(http.server.SimpleHTTPRequestHandler):
-    def send_head(self):
-        path = self.translate_path(self.path)
-        if not os.path.isfile(path):
-            self.send_error(404)
-            return None
-        size = os.path.getsize(path)
-        handle = open(path, "rb")
-        wanted = self.headers.get("Range")
-        if wanted is None:
-            self.send_response(200)
-            self.send_header("Content-Length", str(size))
-            self.end_headers()
-            return handle
-        first, last = wanted.replace("bytes=", "").split("-")
-        start = int(first)
-        stop = min(int(last) if last else size - 1, size - 1)
-        handle.seek(start)
-        self.send_response(206)
-        self.send_header("Content-Range", f"bytes {start}-{stop}/{size}")
-        self.send_header("Content-Length", str(stop - start + 1))
-        self.end_headers()
-        data = handle.read(stop - start + 1)
-        handle.close()
-        self.wfile.write(data)
-        return None
-
-    def log_message(self, *arguments):
-        pass
-
-
-os.chdir(sys.argv[1])
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RangeRequests)
-print(server.server_address[1], flush=True)
-server.serve_forever()
-"""
-
-
-def test_a_file_at_a_url_is_read_with_range_requests(tmp_path, dem_in_degrees):
-    # a file server answering HTTP range requests, as cloud storage does (GDAL reads COGs this way); it runs in its
-    # own process, because GDAL waits for the network while holding Python's lock
-    script = tmp_path / "range_server.py"
-    script.write_text(RANGE_SERVER)
-    server = subprocess.Popen([sys.executable, str(script), str(tmp_path)], stdout=subprocess.PIPE, text=True)
-    try:
-        port = int(server.stdout.readline())
-        url = f"http://127.0.0.1:{port}/{dem_in_degrees.name}"
-        from_url = Store.create(tmp_path / "url.zarr", url, tiles_per_shard=1)
-        from_disk = Store.create(tmp_path / "disk.zarr", dem_in_degrees, tiles_per_shard=1)
-        assert np.array_equal(from_url.read("base", precise=True), from_disk.read("base", precise=True), equal_nan=True)
-        assert from_url.layers[0]["recipe"]["source_file"] is None
-    finally:
-        server.kill()
-        server.wait()
+def test_a_file_at_a_url_is_read_with_range_requests(tmp_path, dem_in_degrees, file_server):
+    url = file_server(tmp_path) + "/" + dem_in_degrees.name
+    from_url = Store.create(tmp_path / "url.zarr", url, tiles_per_shard=1)
+    from_disk = Store.create(tmp_path / "disk.zarr", dem_in_degrees, tiles_per_shard=1)
+    assert np.array_equal(from_url.read("base", precise=True), from_disk.read("base", precise=True), equal_nan=True)
+    assert from_url.layers[0]["recipe"]["source_file"] is None
 
 
 @pytest.fixture
