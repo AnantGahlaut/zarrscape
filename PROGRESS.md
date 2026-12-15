@@ -370,3 +370,13 @@ bundle goes on zarrscape's own release, tag `banner-summit-data-v1`, at WP12).
 
 Try it:
 `.venv\Scripts\python -c "import zarrscape.examples as ex; s = ex.banner_summit('banner.zarr', data_folder='<bundle folder>'); print(s.describe())"`
+
+## 2026-12-15 · The repository is public
+Anant made `AnantGahlaut/zarrscape` public (GitHub had stopped running CI on the private repo; public repos run it
+free). Before that, its whole history was rewritten (same 40 commits, messages and code) to take out local and lab
+paths and personal details from the planning files, and to put the GitHub no-reply address on every commit; a
+backup of the history from before is kept off GitHub.
+- Commit IDs quoted in the entries above are from before the rewrite; each commit has a new ID now.
+- The CI runs linked above were removed with the old history (they pointed at its commits); each was green, as
+  logged when it ran.
+

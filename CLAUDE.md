@@ -39,7 +39,7 @@ Read this first, then `PLAN.md` (the design and every decision) and `TASKS.md` (
 
 ## Forbidden without Anant's explicit OK (ask in QUESTIONS.md and wait)
 
-- Pushing anywhere except the private repo below; making any repo public; tags, GitHub releases.
+- Pushing anywhere except `main` of the repo below; making any other repo public; tags, GitHub releases.
 - Uploading to TestPyPI or PyPI.
 - Downloads over ~100 MB. Anything on shared computers or shared drives.
 - Editing files outside this repo. **Reading** these is fine:
@@ -50,15 +50,18 @@ Read this first, then `PLAN.md` (the design and every decision) and `TASKS.md` (
 
 ## GitHub (Anant, 2026-12-13)
 
-- The repo is **`AnantGahlaut/zarrscape`, private**; WP0 creates it (`gh repo create AnantGahlaut/zarrscape
-  --private --source . --remote origin --push`).
+- The repo is **`AnantGahlaut/zarrscape`, public since 2026-12-15** (Anant). WP0 created it private; before it went
+  public its history was cleaned of local and lab paths and personal email addresses.
+- **It is public: nothing private goes in tracked files** (no cluster or lab drive names, no paths on Anant's
+  laptop, no personal email addresses). Local notes go in `CLAUDE.local.md` (not in git). Commits use the address
+  `118869617+AnantGahlaut@users.noreply.github.com` (set in this repo's git config).
 - **Standing permission:** push `main` to it after each WP commit (and after fixes), so CI runs.
-- **Still needs Anant's explicit OK each time:** making it public, tags or releases, TestPyPI or PyPI uploads,
-  adding collaborators, changing repo settings.
+- **Still needs Anant's explicit OK each time:** tags or releases, TestPyPI or PyPI uploads, adding collaborators,
+  changing repo settings.
 
 ## Commits (Anant, 2026-12-13)
 
-- Local commits, at least one per WP, pushed to the private repo (see GitHub above).
+- Local commits, at least one per WP, pushed to the repo (see GitHub above).
 - **Good, positive messages:**
   - subject `WP<n>: <what it adds or improves>`, imperative mood, at most ~72 characters (e.g. "WP2: Add Grid with
     auto UTM and alignment checks");
