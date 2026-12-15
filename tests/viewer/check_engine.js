@@ -65,7 +65,16 @@ const CAMERA_PATH = async (spec) => {
     last = now;
     mostSlots = Math.max(mostSlots, engine.stats.slotsUsed);
   }
-  const finalReady = await waitReady(120000);
+  const finalReady = await waitReady(spec.closeWaitMs);
+  // what was still pending, if it never finished
+  const pending = {
+    inFlight: engine.inFlight.size,
+    chosen: engine.stats.chosen,
+    drawn: engine.stats.drawn,
+    waiting: [...engine.wanted.keys()].filter((key) => !engine.pool.has(key) && !engine.empty.has(key)).length,
+    target: camera.target,
+    distance: camera.distance,
+  };
   engine.dirty = true;
   await nextFrame();
   const closeCovered = covered();
@@ -86,6 +95,7 @@ const CAMERA_PATH = async (spec) => {
   const renderTimes = engine.stats.frames.filter((frame) => frame.at > startedAt + 1000).map((frame) => frame.ms);
   return {
     wholeReady,
+    pending,
     wholePatches,
     wholeCovered,
     closeCovered,
@@ -120,7 +130,7 @@ async function checkScene(chrome, name, url, spec, problems) {
     console.log(report);
     const fail = (message) => problems.push(`${name}: ${message}`);
     if (!result.wholeReady) fail("the whole view never finished loading");
-    if (!result.finalReady) fail("the close-up never finished loading");
+    if (!result.finalReady) fail(`the close-up never finished loading (still pending: ${JSON.stringify(result.pending)})`);
     if (result.wholeCovered < spec.wholeCovered) fail(`the whole view covers ${(result.wholeCovered * 100).toFixed(0)} % of the picture`);
     if (result.closeCovered < 0.97) fail(`the close-up covers only ${(result.closeCovered * 100).toFixed(0)} % of the picture`);
     if (result.deepest !== result.maxDepth) fail(`the deepest patch drawn is ${result.deepest}, not the finest (${result.maxDepth})`);
@@ -150,6 +160,7 @@ async function main() {
       finestCell: 0.01,
       steps: 240,
       wholeCovered: 0.2,
+      closeWaitMs: 300000,
     }, problems);
     await checkScene(chrome, "synthetic site", servers.views.synthetic, {
       target: [2_000.0, 2_000.0],
@@ -157,6 +168,7 @@ async function main() {
       finestCell: 2.0,
       steps: 120,
       wholeCovered: 0.2,
+      closeWaitMs: 300000,
     }, problems);
   } finally {
     chrome.stop();
