@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import warnings
 import webbrowser
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from typing import IO, Any
 
 from zarrscape.examples import cache_folder
 from zarrscape.server import Server, serve
+from zarrscape.store import Store
 
 LOG = logging.getLogger("zarrscape")
 WINDOW_SIZE = (1280, 860)  # the app window's first size, in pixels
@@ -37,6 +39,7 @@ WAIT_STEP = 0.25  # seconds between checks while waiting
 CLOSED_AFTER = 5.0  # seconds without any viewer page before the view counts as closed (a reload reconnects sooner)
 START_TIMEOUT = 30.0  # seconds a browser that has already ended gets for its page to appear (it may have handed off)
 PROFILE_LOCK = "zarrscape-window.lock"  # held by zarrscape while a window uses the profile
+SHADINGS = ("soft", "strong", "flat", "sun")
 # app-mode browsers, best first: Windows (under Program Files or the user's local programs), macOS (.app bundles),
 # then commands on Linux (and anywhere else)
 WINDOWS_BROWSERS = (
@@ -67,6 +70,12 @@ BROWSER_COMMANDS = (
 def view(
     store: Any,
     *,
+    layer: str | None = None,
+    shading: str | None = None,
+    sun: tuple[float, float] | None = None,
+    light: float | None = None,
+    exaggeration: float | None = None,
+    resolution: float | None = None,
     window: str = "app",
     inline: bool = False,
     port: int | None = None,
@@ -74,10 +83,28 @@ def view(
 ) -> Any:
     """Show a store in the viewer.
 
+    What is shown is chosen here, in code (PLAN D34); the options travel in the viewer page's address.
+
     Parameters
     ----------
     store : str, Path, Store
         A store's folder (or :class:`~zarrscape.Store`), or a store's URL (``http://`` or ``https://``).
+    layer : str, optional
+        The layer draped on the terrain: its name (the latest date of a layer with dates), ``"name@YYYY-MM-DD"``, or
+        ``"name:view"`` for a band layer's view or band (e.g. ``"naip:true colour"``). Default: the first layer
+        after the terrain.
+    shading : {"soft", "strong", "flat", "sun"}, optional
+        "soft" (the default: bright, slight shadows), "strong" (deeper shadows), "flat" (the colours exactly) or
+        "sun" (light from ``sun``).
+    sun : (float, float), optional
+        The sun's direction (degrees clockwise from north) and height (degrees above the horizon); implies
+        ``shading="sun"``.
+    light : float, optional
+        The sun's strength, 0 to 1 (shading "sun").
+    exaggeration : float, optional
+        How much heights are stretched; default: more for flatter sites.
+    resolution : float, optional
+        A forced cell size in metres (finer than the automatic choice costs more tiles; the nearest get it first).
     window : {"app", "tab"}, default "app"
         "app" opens an app window (Chrome, Edge, Chromium or Brave in app mode), or a tab if none can be started;
         "tab" opens a tab of your default browser.
@@ -98,7 +125,8 @@ def view(
     Raises
     ------
     ValueError
-        For a ``window`` other than "app" or "tab", a folder that isn't a store, a port that can't be used, or
+        For an option the store doesn't have (an unknown layer, date or view, naming the choices) or out of range,
+        a ``window`` other than "app" or "tab", a folder that isn't a store, a port that can't be used, or
         ``inline`` without IPython.
     KeyboardInterrupt
         After Ctrl+C while waiting (the window and the server are stopped first).
@@ -106,21 +134,31 @@ def view(
     Examples
     --------
     >>> zs.view("site.zarr")  # doctest: +SKIP
+    >>> zs.view("banner.zarr", layer="naip:true colour", shading="strong")  # doctest: +SKIP
     >>> zs.view("https://example.org/site.zarr", window="tab")  # doctest: +SKIP
     """
     if window not in ("app", "tab"):
         raise ValueError(f"window must be 'app' or 'tab', got {window!r}")
+    options = view_options(
+        store,
+        layer=layer,
+        shading=shading,
+        sun=sun,
+        light=light,
+        exaggeration=exaggeration,
+        resolution=resolution,
+    )
     if inline:
         try:
             from IPython.display import IFrame
         except ImportError as error:
             raise ValueError("inline=True shows the viewer in a Jupyter notebook and needs IPython") from error
         server = serve(store, port=port)
-        frame = IFrame(server.view_url, width="100%", height=INLINE_HEIGHT)
+        frame: Any = IFrame(_address(server, options), width="100%", height=INLINE_HEIGHT)
         frame.server = server
         return frame
     server = serve(store, port=port)
-    process, reservation = _open_window(window, server.view_url)
+    process, reservation = _open_window(window, _address(server, options))
     threading.Thread(target=_watch, args=(server, process, reservation), name="zarrscape-view", daemon=True).start()
     LOG.info("zarrscape is showing %s at %s", store, server.view_url)
     if block is None:
@@ -133,6 +171,88 @@ def view(
             _end(server, process, reservation)
             raise
     return server
+
+
+def view_options(
+    store: Any,
+    *,
+    layer: str | None = None,
+    shading: str | None = None,
+    sun: tuple[float, float] | None = None,
+    light: float | None = None,
+    exaggeration: float | None = None,
+    resolution: float | None = None,
+) -> dict[str, str]:
+    """Check the viewer options against the store and write them as the page's address parts (see :func:`view`).
+
+    Raises
+    ------
+    ValueError
+        For an unknown layer, date or view (naming the choices), an unknown shading, or a number out of range.
+
+    Examples
+    --------
+    >>> view_options("https://example.org/site.zarr", shading="sun", sun=(225, 30), light=0.9)
+    {'shading': 'sun', 'sun': '225,30', 'light': '0.9'}
+    """
+    options: dict[str, str] = {}
+    if layer is not None:
+        options["layer"] = _choose_layer(store, layer)
+    if shading is not None and shading not in SHADINGS:
+        raise ValueError(f"shading must be one of {', '.join(SHADINGS)}; got {shading!r}")
+    if sun is not None:
+        direction, height = (float(value) for value in sun)
+        if not 0 <= height <= 90:
+            raise ValueError(f"the sun's height is 0 to 90 degrees above the horizon; got {height:g}")
+        options["shading"] = shading or "sun"
+        options["sun"] = f"{direction % 360:g},{height:g}"
+    elif shading is not None:
+        options["shading"] = shading
+    if light is not None:
+        if not 0 <= light <= 1:
+            raise ValueError(f"light is the sun's strength, 0 to 1; got {light:g}")
+        options["light"] = f"{light:g}"
+    for name, value in (("exaggeration", exaggeration), ("resolution", resolution)):
+        if value is not None:
+            if not value > 0:
+                raise ValueError(f"{name} must be a positive number; got {value!r}")
+            options[name] = f"{float(value):g}"
+    return options
+
+
+def _choose_layer(store: Any, choice: str) -> str:
+    """Find a layer (and view) in a local store, or take a remote store's at its word; the key the viewer reads."""
+    if isinstance(store, str) and "://" in store:
+        return choice  # a remote store's layers are only known to the viewer, which reports an unknown one
+    description = store if isinstance(store, Store) else Store.open(store)
+    name, _, view_name = choice.partition(":")
+    layers = description.layers
+    found = next((entry for entry in layers if entry["key"] == name), None)
+    if found is None:
+        dated = [entry for entry in layers if entry["name"] == name]
+        if not dated:
+            keys = ", ".join(entry["key"] for entry in layers)
+            raise ValueError(f"the store has no layer {name!r}; its layers are {keys}")
+        found = max(dated, key=lambda entry: entry["date"] or "")  # the latest date
+    if not view_name:
+        return str(found["key"])
+    if not found.get("bands"):
+        raise ValueError(f"layer {found['key']!r} has no views or bands to choose (it has one band)")
+    views = list((found.get("views") or {}).keys())
+    bands = [band["name"] for band in found["bands"]]
+    if view_name not in views and view_name not in bands:
+        raise ValueError(
+            f"layer {found['key']!r} has no view or band {view_name!r}; views: {', '.join(views) or 'none'}; "
+            f"bands: {', '.join(bands)}"
+        )
+    return f"{found['key']}:{view_name}"
+
+
+def _address(server: Server, options: dict[str, str]) -> str:
+    """Give the viewer's address with the options added."""
+    if not options:
+        return server.view_url
+    return server.view_url + "&" + urllib.parse.urlencode(options, quote_via=urllib.parse.quote)
 
 
 def find_app_browser() -> Path | None:

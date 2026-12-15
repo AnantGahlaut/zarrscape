@@ -336,3 +336,37 @@ def test_a_real_browser_opens_the_served_viewer_and_reads_the_store(store, tmp_p
         chrome.kill()
         chrome.wait(timeout=30)
     assert "" in asked and "main.js" in asked and "engine.js" in asked  # the page, and its modules
+
+
+def test_what_to_show_is_chosen_in_code_and_checked_against_the_store(store, tabs):
+    grid = store.grid
+    store.add_layer("snow", np.full((100, 90), 1.0), date="2021-01-01")
+    store.add_layer("snow", np.full((100, 90), 2.0), date="2021-03-01")
+    bands = [(np.full((100, 90), value), grid) for value in (10.0, 20.0, 30.0)]
+    store.add_layer("image", bands, kind="bands", band_names=["red", "green", "blue"])
+
+    def shown(**options):
+        server = view(store.path, window="tab", block=False, **options)
+        server.close()
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(tabs[-1]).query)
+
+    assert shown(layer="snow")["layer"] == ["snow@2021-03-01"]  # a name alone: its latest date
+    assert shown(layer="snow@2021-01-01")["layer"] == ["snow@2021-01-01"]
+    assert shown(layer="image:true colour")["layer"] == ["image:true colour"]
+    assert shown(layer="image:green")["layer"] == ["image:green"]  # a single band
+    chosen = shown(shading="strong", exaggeration=2.5)
+    assert chosen["shading"] == ["strong"] and chosen["exaggeration"] == ["2.5"]
+    chosen = shown(sun=(225, 30), light=0.8)
+    assert chosen["shading"] == ["sun"] and chosen["sun"] == ["225,30"] and chosen["light"] == ["0.8"]
+    assert "layer" not in shown()  # nothing chosen: the viewer's defaults
+    for options, message in (
+        ({"layer": "nope"}, "no layer 'nope'; its layers are base, snow@2021-01-01, snow@2021-03-01, image"),
+        ({"layer": "image:pink"}, "no view or band 'pink'; views: true colour; bands: red, green, blue"),
+        ({"layer": "snow:anything"}, "has no views or bands to choose"),
+        ({"shading": "dark"}, "shading must be one of soft, strong, flat, sun"),
+        ({"light": 2}, "light is the sun's strength, 0 to 1"),
+        ({"sun": (90, 120)}, "the sun's height is 0 to 90 degrees"),
+        ({"exaggeration": 0}, "exaggeration must be a positive number"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            view(store.path, window="tab", block=False, **options)
