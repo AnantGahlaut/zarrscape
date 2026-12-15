@@ -321,6 +321,7 @@ This replaces the mixed way of working agreed earlier the same day.
 | D30 | Shard size per array | each array's tiles per shard is the largest power of two up to the store's (64) that still gives at least 16 shards, so a medium-sized layer is built on all cores; each level lists its own (Anant, 2026-12-14) |
 | D31 | Default gzip level | 1 (was 6): on real tiles it compresses about 5 x faster for 1-3 % bigger files (int16 ratio 1.42 vs 1.43); any level 1-9 can still be chosen per store. Found while making medium builds 3 x faster (WP5b) (Anant, 2026-12-14) |
 | D32 | Reading a layer once | a layer whose scanned values fit in memory (2 GB, and at most an eighth of the machine's) keeps the scan's blocks for level 0, so its file is read once (two 100 MB files: about 3.9 x faster than before WP5b instead of 3.2 x); a bigger layer is read again piece by piece, so memory stays bounded whatever the size (D22) (Anant, 2026-12-14) |
+| D33 | What `zs.serve()` returns | a `Server` object (`.url`, `.view_url`, `.close()`, a `with` block), not a bare URL, so the server can be stopped (Anant, 2026-12-14) |
 
 **Still to decide (before Dec 27):**
 

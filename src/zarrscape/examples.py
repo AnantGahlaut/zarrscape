@@ -13,15 +13,12 @@ import hashlib
 import json
 import math
 import os
-import re
 import shutil
 import sys
 import tempfile
-import threading
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Iterator
 from pathlib import Path
 
 import google_crc32c
@@ -36,6 +33,7 @@ from zarrscape import __version__
 from zarrscape.grid import Grid
 from zarrscape.pyramid import NO_DATA, TILE_SIZE, level_shapes, pack
 from zarrscape.readers import open_file
+from zarrscape.server import Document, Server, bytes_document
 from zarrscape.store import DESCRIPTION_FILE, FORMAT_VERSION, Store
 
 # the synthetic site: made up, at real UTM 11N coordinates in the mountains of central Idaho
@@ -332,25 +330,33 @@ class GiantScene:
         )
         self.shapes = level_shapes(self.grid.shape)
         self.documents = self._documents()
-        scene = self
-
-        class Handler(_GiantSceneRequests):
-            giant = scene
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        # the same server as for any store (zarrscape.server): ranges, CORS, HTTP/1.1; only what it holds differs
+        self._server = Server(self.find, port, store_url="")
 
     @property
     def url(self) -> str:
         """The scene's address, e.g. ``http://127.0.0.1:53211``."""
-        return f"http://127.0.0.1:{self._server.server_address[1]}"
+        return self._server.url
 
     def close(self) -> None:
         """Stop the server."""
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join()
+        self._server.close()
+
+    def find(self, path: str) -> Document | None:
+        """Give what a path holds: zarrscape.json and the Zarr metadata, or a shard made on request (else None)."""
+        document = self.documents.get(path)
+        if document is not None:
+            kind = "application/json" if path.endswith(".json") else "application/octet-stream"
+            return bytes_document(document, kind)
+        shard = _parse_shard(path, self)
+        if shard is None:
+            return None
+        key, level, shard_row, shard_col = shard
+        length = self.shard_length(level, shard_row, shard_col)
+        if length is None:
+            return None  # a missing shard means no data, as in a real store
+        parts = functools.partial(self.shard_parts, key, level, shard_row, shard_col)
+        return Document(length, "application/octet-stream", parts)
 
     def __enter__(self) -> "GiantScene":
         """Use the scene in a ``with`` block."""
@@ -523,86 +529,6 @@ class GiantScene:
         return documents
 
 
-class _GiantSceneRequests(BaseHTTPRequestHandler):
-    """Answers requests for the giant scene's files, with HTTP range requests (as cloud storage does)."""
-
-    giant: GiantScene
-    protocol_version = "HTTP/1.1"  # keeps connections open between requests, as a viewer wants
-
-    def do_GET(self) -> None:  # noqa: N802 (the name http.server calls)
-        """Send a file, or the requested range of it."""
-        self._answer(send_body=True)
-
-    def do_HEAD(self) -> None:  # noqa: N802 (the name http.server calls)
-        """Send a file's headers only."""
-        self._answer(send_body=False)
-
-    def do_OPTIONS(self) -> None:  # noqa: N802 (the name http.server calls)
-        """Allow a browser on another address to ask for ranges."""
-        self.send_response(204)
-        self._shared_headers()
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Range")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def log_message(self, format: str, *arguments: object) -> None:  # noqa: A002 (http.server's name)
-        """Stay quiet (no line per request)."""
-
-    def _answer(self, send_body: bool) -> None:
-        """Find the file, apply any range, and send it."""
-        path = self.path.split("?")[0].strip("/")
-        document = self.giant.documents.get(path)
-        shard = _parse_shard(path, self.giant)
-        make_parts: Callable[[int, int], Iterator[bytes]]
-        if document is not None:
-            length = len(document)
-            make_parts = _slicer(document)
-        elif shard is not None:
-            key, level, shard_row, shard_col = shard
-            shard_length = self.giant.shard_length(level, shard_row, shard_col)
-            if shard_length is None:
-                self._not_found()
-                return
-            length = shard_length
-            make_parts = functools.partial(self.giant.shard_parts, key, level, shard_row, shard_col)
-        else:
-            self._not_found()
-            return
-        wanted = _parse_range(self.headers.get("Range"), length)
-        if wanted is None:
-            self.send_response(416)
-            self._shared_headers()
-            self.send_header("Content-Range", f"bytes */{length}")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        start, stop, partial = wanted
-        self.send_response(206 if partial else 200)
-        self._shared_headers()
-        self.send_header("Content-Type", "application/json" if path.endswith(".json") else "application/octet-stream")
-        self.send_header("Content-Length", str(stop - start))
-        if partial:
-            self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{length}")
-        self.end_headers()
-        if send_body:
-            for part in make_parts(start, stop):
-                self.wfile.write(part)
-
-    def _shared_headers(self) -> None:
-        """Headers every answer has: byte ranges, and access for pages served from another address."""
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
-
-    def _not_found(self) -> None:
-        """Answer 404 (a missing shard means no data, as in a real store)."""
-        self.send_response(404)
-        self._shared_headers()
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-
 def giant_scene_server(port: int = 0) -> GiantScene:
     """Serve a 1,000 km x 1,000 km scene at 1 cm, made on request: a test tool for the viewer's tile engine.
 
@@ -632,15 +558,6 @@ def giant_scene_server(port: int = 0) -> GiantScene:
     return GiantScene(port)
 
 
-def _slicer(document: bytes) -> Callable[[int, int], Iterator[bytes]]:
-    """Make a function giving bytes ``start`` to ``stop`` of a document (as one part)."""
-
-    def parts(start: int, stop: int) -> Iterator[bytes]:
-        yield document[start:stop]
-
-    return parts
-
-
 def _parse_shard(path: str, giant: GiantScene) -> tuple[str, int, int, int] | None:
     """Read a shard path ``<layer>/<level>/c/<row>/<col>``; None for anything else."""
     parts = path.split("/")
@@ -652,34 +569,6 @@ def _parse_shard(path: str, giant: GiantScene) -> tuple[str, int, int, int] | No
     if level >= len(giant.shapes):
         return None
     return parts[0], level, int(parts[3]), int(parts[4])
-
-
-def _parse_range(header: str | None, length: int) -> tuple[int, int, bool] | None:
-    """Read an HTTP Range header as (start, stop, is it a range), or None when the range can't be met (416).
-
-    One byte range (``bytes=a-b``, ``bytes=a-`` or ``bytes=-n``) is served; any other header (several ranges, or
-    one that doesn't parse) is ignored and the whole file is sent, as HTTP allows and S3 does.
-
-    Examples
-    --------
-    >>> _parse_range("bytes=-10", 100), _parse_range("bytes=5-", 100), _parse_range("pages=1", 100)
-    ((90, 100, True), (5, 100, True), (0, 100, False))
-    """
-    if header is None:
-        return 0, length, False
-    match = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip())
-    if match is None or not (match.group(1) or match.group(2)):
-        return 0, length, False
-    if not match.group(1):
-        suffix = int(match.group(2))
-        return None if suffix == 0 else (max(0, length - suffix), length, True)
-    start = int(match.group(1))
-    if match.group(2) and int(match.group(2)) < start:
-        return 0, length, False
-    if start >= length:
-        return None
-    stop = min(int(match.group(2)) + 1, length) if match.group(2) else length
-    return start, stop, True
 
 
 # ---------------------------------------------------------------------- Banner Summit, Idaho

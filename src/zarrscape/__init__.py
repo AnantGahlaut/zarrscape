@@ -8,6 +8,8 @@ The public names (``Grid``, ``Store``, ``view``, ``publish``) are added as their
 __version__ = "0.1.0.dev0"
 
 from zarrscape.grid import Grid  # noqa: E402  (after the version, which the grid doesn't need)
+from zarrscape.server import Server, serve  # noqa: E402
 from zarrscape.store import Store  # noqa: E402
+from zarrscape.viewing import view  # noqa: E402
 
-__all__ = ["Grid", "Store", "__version__"]
+__all__ = ["Grid", "Server", "Store", "__version__", "serve", "view"]

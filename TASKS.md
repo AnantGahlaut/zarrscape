@@ -194,7 +194,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | ✅ 2026-12-14 |
 | 5b | Multi-band layers (RGB, band indexes) + shard sizes that use every core (PLAN D29-D32) | 4, 5 | ✅ 2026-12-14 |
 | **M1** | **check-in: a DEM in degrees + a 30 m layer → a valid store; a 20 GB store builds with small memory** | 4, 5 | |
-| 6 | server.py + view.py: local server with ranges, app window / tab / Jupyter | 3 | ⬜ |
+| 6 | server.py + viewing.py: local server with ranges, app window / tab / Jupyter | 3 | 🟨 2026-12-14 |
 | 7 | viewer engine: per-tile detail, tile cache, precision, sharded reader | 5, 6 | ⬜ |
 | **M2** | **check-in: `zs.view()` opens a window; the 1,000 km / 1 cm scene zooms smoothly** | 6, 7 | |
 | 8 | viewer interface: menu from kinds, legends, categorical, dates, split view, forced resolution, exaggeration | 7 | ⬜ |
@@ -357,21 +357,31 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   layer read back within each band's step, xarray opening a band level, the viewer's way of reading one band's
   tile from shard bytes, rebuilds; and two 100 MB single-band files build at least 3 x faster than before (28 s).
 
-### WP6. server.py + view.py
-- `serve(path, port=None) -> url`: a threaded local HTTP server for one store plus the packaged viewer. It
-  supports:
-  - range requests (206, `Content-Range`, `Accept-Ranges`);
-  - correct content types and CORS;
-  - quiet logs, and port 0 → a free port.
-- `zs.view(store_or_path_or_url, *, window="app", inline=False, port=None, block=None)`:
-  - `"app"` opens Edge or Chrome with `--app=<url>`, looking in standard install paths on Windows, macOS and Linux;
+### WP6. server.py + viewing.py
+- `zs.serve(store, *, port=None) -> Server` (a server object, PLAN D33): a threaded server on 127.0.0.1 for one store
+  plus the packaged viewer. A local store (folder or `Store`) is served at `/store/`, the viewer at `/`; for a
+  store's URL only the viewer is served and it reads the store directly. It supports:
+  - range requests (206, `Content-Range`, `Accept-Ranges`, 416), HEAD, OPTIONS;
+  - correct content types, CORS and `Cache-Control: no-cache`;
+  - quiet logs, and port None / 0 → a free port;
+  - only the store's and the viewer's own files (`..`, absolute paths and drives are refused with 404).
+- `Server`: `.url`, `.store_url`, `.view_url` (`<url>/?store=<store_url>`), `.close()`, `.closed`, a `with` block.
+  The giant test scene uses the same request handling (`Server(find)`), with its files made on request.
+- `zs.view(store_or_path_or_url, *, window="app", inline=False, port=None, block=None)` (module `viewing.py`:
+  a module named `view` would be hidden by the function `zs.view`):
+  - `"app"` opens Chrome, then Edge, then Chromium or Brave with `--app=<url>`, looking in standard install paths on
+    Windows, macOS and Linux, with its own profile in the cache folder (`app-window`, or `app-window-2`, ... while
+    another window has it open), so closing the window stops the server;
   - otherwise it falls back to `webbrowser.open` (a tab); `window="tab"` forces a tab;
-  - `inline=True` returns an IPython IFrame;
-  - `block=None` means block (Ctrl+C to stop) in scripts and return at once in interactive sessions or Jupyter.
+  - `inline=True` returns an IPython IFrame (its `.server` is the server);
+  - `block=None` means block in scripts (until the window closes, or Ctrl+C) and return at once in interactive
+    sessions or Jupyter.
+- The viewer folder holds a placeholder page until WP7: it reads `zarrscape.json` and lists the layers.
 - **Done when:**
   - tests cover range requests (first bytes, a middle range, the suffix "last N bytes", 416 when out of range);
-  - the server serves the viewer files from the installed package;
-  - `view(..., window="tab")` calls `webbrowser.open` (mocked); finding the app browser is tested with mocked paths.
+  - the server serves the viewer files from the installed package (CI installs the wheel and fetches the page);
+  - `view(..., window="tab")` calls `webbrowser.open` (mocked); finding the app browser is tested with mocked paths
+    on all three systems; closing the app window stops the server; a real headless browser reads a served store.
 
 ### WP7. Viewer engine (`src/zarrscape/viewer/`, the heart of v0)
 Reference for camera, touch, shaders, mesh building and the time-budgeted mesh work:

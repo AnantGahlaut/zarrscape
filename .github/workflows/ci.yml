@@ -129,6 +129,8 @@ jobs:
           "$FRESH/python" -m pip install dist/*.whl
           "$FRESH/zarrscape" --version
           "$FRESH/python" -c "import zarrscape; print('import ok', zarrscape.__version__)"
+          # the installed package serves its own viewer files
+          "$FRESH/python" -c "import urllib.request, zarrscape; server = zarrscape.serve('https://example.org/site.zarr'); page = urllib.request.urlopen(server.url + '/').read(); server.close(); assert b'zarrscape' in page; print('viewer served ok')"
 
   slow:
     if: github.event_name == 'workflow_dispatch' && inputs.slow
