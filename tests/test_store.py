@@ -65,8 +65,11 @@ import sys
 
 import numpy as np
 
+import zarrscape.store
 from zarrscape.grid import Grid
 from zarrscape.store import Store
+
+zarrscape.store.KEEP_SCAN_BYTES = 0  # level 0 reads the source again, so a read can crash it (PLAN D32)
 
 
 class Crashing:
@@ -301,7 +304,7 @@ def test_a_create_killed_part_way_finishes_when_run_again(tmp_path):
     assert resumed.validate() == []
 
 
-def test_a_failure_stops_the_build_without_running_every_other_piece(tmp_path):
+def test_a_failure_stops_the_build_without_running_every_other_piece(tmp_path, read_twice):
     store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
     with pytest.raises(RuntimeError, match="disk unplugged"):
         store.add_layer("snow", FailingValues(terrain() / 1000, reads_before_failing=11), workers=1)
@@ -551,7 +554,7 @@ def test_layer_names_that_could_touch_other_files_are_refused(store, tmp_path):
     assert store.validate() == []
 
 
-def test_a_resume_with_another_precise_choice_or_changed_values_is_refused(tmp_path):
+def test_a_resume_with_another_precise_choice_or_changed_values_is_refused(tmp_path, read_twice):
     store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
     with pytest.raises(RuntimeError):
         store.add_layer("snow", FailingValues(terrain() / 1000, reads_before_failing=11), precise=False, workers=1)
@@ -576,7 +579,7 @@ def test_pieces_inside_shards_give_exactly_the_same_store(tmp_path, monkeypatch)
     assert pieces.layers[0]["stats"] == whole_shards.layers[0]["stats"]
 
 
-def test_memory_stays_the_same_whatever_the_layer_size(tmp_path, monkeypatch):
+def test_memory_stays_the_same_whatever_the_layer_size(tmp_path, monkeypatch, read_twice):
     monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
     monkeypatch.setattr(store_module, "SAMPLE_SIZE", 1000)
     peaks = {}
@@ -732,7 +735,7 @@ def test_overwrite_only_deletes_a_store_or_an_empty_folder(tmp_path):
         Store.create(other_format, base=(np.ones((10, 10)), make_grid(10, 10)))
 
 
-def test_removed_layers_and_unfinished_builds_stay_out_of_the_consolidated_metadata(store):
+def test_removed_layers_and_unfinished_builds_stay_out_of_the_consolidated_metadata(store, read_twice):
     store.add_layer("snow", np.ones((600, 520)))
     store.remove_layer("snow")
     with pytest.raises(RuntimeError):
@@ -759,7 +762,7 @@ def test_classes_are_counted_across_pieces_too(tmp_path):
         store.add_layer("ids", codes, kind="categorical")
 
 
-def test_other_workers_stop_at_their_next_piece_after_a_failure(tmp_path, monkeypatch):
+def test_other_workers_stop_at_their_next_piece_after_a_failure(tmp_path, monkeypatch, read_twice):
     monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
     store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=2)
     first_shard_failed = threading.Event()
@@ -792,7 +795,7 @@ def test_other_workers_stop_at_their_next_piece_after_a_failure(tmp_path, monkey
     assert sorted(progress) == ["0 0 0", "0 0 256", "0 0 512"]
 
 
-def test_a_worker_stopped_part_way_through_a_shard_leaves_no_half_written_files(tmp_path, monkeypatch):
+def test_a_worker_stopped_part_way_through_a_shard_leaves_no_half_written_files(tmp_path, monkeypatch, read_twice):
     # 2,048 x 2,048 cells: shards of 2 x 2 tiles (16 shards), each written in 4 pieces of 256 x 256
     monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
     size = 2048
@@ -911,3 +914,105 @@ def test_explicit_levels_read_level_0_in_bounded_parts(tmp_path, monkeypatch):
     expected = (terrain() / 1000).reshape(60, 10, 52, 10).mean(axis=(1, 3))
     step = store.layers[1]["scale_factor"]
     assert np.allclose(store.read("snow", 1), expected, atol=step / 2 + 1e-9)
+
+
+class CountingReads:
+    """Values that count how often each block is read."""
+
+    def __init__(self, values):
+        self.values = values
+        self.shape = values.shape
+        self.dtype = values.dtype
+        self.reads = {}
+
+    def __getitem__(self, key):
+        corner = (key[0].start, key[1].start)
+        self.reads[corner] = self.reads.get(corner, 0) + 1
+        return self.values[key]
+
+
+def test_a_layer_that_fits_in_memory_is_read_once_and_a_bigger_one_twice_with_the_same_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    values = terrain() / 1000
+    kept = Store.create(tmp_path / "kept.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    once = CountingReads(values)
+    kept.add_layer("snow", once)
+    assert set(once.reads.values()) == {1}  # the scan's blocks went straight into level 0 (PLAN D32)
+    monkeypatch.setattr(store_module, "KEEP_SCAN_BYTES", 1000)  # now the layer is too big to keep
+    streamed = Store.create(tmp_path / "streamed.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    twice = CountingReads(values)
+    streamed.add_layer("snow", twice)
+    assert set(twice.reads.values()) == {2}
+    assert once.reads.keys() == twice.reads.keys()
+    for level in range(len(kept.layers[1]["levels"])):
+        assert np.array_equal(kept.read("snow", level), streamed.read("snow", level), equal_nan=True)
+    assert np.array_equal(kept.read("snow", precise=True), streamed.read("snow", precise=True), equal_nan=True)
+    assert kept.layers[1]["stats"] == streamed.layers[1]["stats"]
+
+
+def test_a_resumed_build_keeps_only_the_blocks_it_still_has_to_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    original_finish = store_module._ShardFile.finish
+    finished = [0]
+
+    def unplugged(self):
+        finished[0] += 1
+        if finished[0] > 4:  # 4 of level 0's 9 shards (with their precise copies: 2 files each) are finished
+            raise RuntimeError("disk unplugged")
+        original_finish(self)
+
+    monkeypatch.setattr(store_module._ShardFile, "finish", unplugged)
+    with pytest.raises(RuntimeError, match="disk unplugged"):
+        store.add_layer("snow", terrain() / 1000, workers=1)
+    monkeypatch.setattr(store_module._ShardFile, "finish", original_finish)
+    kept_at_level_0 = []
+    original_write = store_module._LayerBuilder._write_level
+
+    def watching(self, number, *arguments):
+        if number == 0:
+            kept_at_level_0.append(len(self.kept))
+        return original_write(self, number, *arguments)
+
+    monkeypatch.setattr(store_module._LayerBuilder, "_write_level", watching)
+    store.add_layer("snow", terrain() / 1000, workers=1)
+    assert kept_at_level_0 == [9 - 2]  # 9 shards of one piece each; the 2 finished ones aren't kept
+    assert np.array_equal(store.read("snow", precise=True), terrain() / 1000)
+
+
+def test_a_levels_progress_reaches_the_disk_before_its_inputs_are_deleted(tmp_path, monkeypatch):
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    events = []
+    original_sync = store_module._sync
+    original_remove = store_module.shutil.rmtree
+
+    def sync(path):
+        if path.name == "progress.txt":
+            events.append("progress synced")
+        original_sync(path)
+
+    def remove(path, *arguments, **options):
+        if path.name.startswith("level"):
+            events.append(f"{path.name} deleted")
+        original_remove(path, *arguments, **options)
+
+    monkeypatch.setattr(store_module, "_sync", sync)
+    monkeypatch.setattr(store_module.shutil, "rmtree", remove)
+    store.add_layer("snow", terrain() / 1000)
+    deleted = [index for index, event in enumerate(events) if event.endswith("deleted")]
+    assert len(deleted) == len(store.layers[1]["levels"]) - 1  # each coarser level's inputs
+    assert all(events[index - 1] == "progress synced" for index in deleted)
+
+
+def test_a_progress_line_cut_short_by_a_crash_is_ended_before_the_build_goes_on(tmp_path, read_twice):
+    store = Store.create(tmp_path / "s.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
+    with pytest.raises(RuntimeError, match="disk unplugged"):
+        store.add_layer("snow", FailingValues(terrain() / 1000, reads_before_failing=11), workers=1)
+    progress = tmp_path / "s.zarr" / "_build" / "snow" / "progress.txt"
+    with progress.open("a", encoding="utf-8") as cut_short:
+        cut_short.write("0 512")  # a crash in the middle of writing a line
+    with pytest.raises(RuntimeError, match="disk unplugged"):
+        store.add_layer("snow", FailingValues(terrain() / 1000, reads_before_failing=11), workers=1)
+    lines = progress.read_text(encoding="utf-8").split("\n")
+    assert "0 512" in lines  # still on its own line, not joined to the next one (and never counted as a shard)
+    assert all(len(line.split()) == 3 for line in lines if line and line != "0 512")

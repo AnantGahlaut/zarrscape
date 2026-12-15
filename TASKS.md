@@ -70,7 +70,7 @@ class Store:
         # resampling; band_names default to the file's band descriptions / file names / band coordinate.
         # precision: "auto" or the int16 step to use (e.g. 0.01).
         # precise: keep a full-precision copy of level 0 in the source's own dtype (PLAN D14); default: yes, except
-        # band layers
+        # band layers, whose copy (if asked for) is float64 with NaN for no data
         # views (band layers): {name: [band names]}: 1 = a band, 2 = normalised difference, 3 = RGB; default "true
         # colour" when bands are named red, green and blue (any band can always be shown on its own)
         # levels: "auto" or explicit cell sizes, e.g. [3, 6, 15, 30, 60, 99] (whole multiples of the first)
@@ -141,7 +141,8 @@ class Store:
   gzip), so the viewer can read one cell's exact value with two range requests.
 - A band layer (`"kind": "bands"`, PLAN D29) has `bands` (each with its own `scale_factor`, `add_offset`, `stats` and
   `range`) and `views` (`"band"`: 1 band with the layer's colormap; `"normalized_difference"`: (a - b) / (a + b) of 2
-  bands, clipped to -1..1; `"rgb"`: 3 bands, each stretched over its own `range`); its own `scale_factor`,
+  bands, clipped to -1..1, no value where a band has none or a + b <= 0; `"rgb"`: 3 bands, each stretched over its
+  own `range`); its own `scale_factor`,
   `add_offset`, `stats` and `range` are null. Its arrays are (band, y, x): chunks (1, 256, 256), so each tile holds
   one band and the viewer fetches only the bands a view uses.
 - `classes` (categorical only): `[{"value": 41, "name": "Deciduous forest", "color": "#68ab5f"}, ...]`.
@@ -378,7 +379,11 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
 - **Reads** zarrscape.json; tiles through the sharded reader:
   - fetch each shard's index once with a suffix range request, keep it in an LRU cache;
   - then range-request the tile bytes, decode with `DecompressionStream("gzip")`, and turn them into int16;
-  - every request carries `?v=<build>`.
+  - every request carries `?v=<build>`;
+  - each level's shard size comes from its own `tiles_per_shard` (PLAN D30), never the store-wide value;
+  - **band layers** (PLAN D29): a view uses 1-3 bands, each band's tile at `<path>/c/<band>/<row>/<col>`; a drawn
+    tile takes one texture slot per band in use, only those bands are fetched, and each band decodes with its own
+    `scale_factor` / `add_offset`.
 - **Per-tile detail (quadtree):**
   - start from the coarsest level and split a tile into its 4 children while its screen-space size is too big;
   - each drawn tile uses the same level for its colours and its 3D ground (built from the ground layer's tile at
@@ -424,6 +429,13 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
 - **Value readout:** tap or click a cell to show its exact value (from the precise copy: two range requests),
   units, the cell's coordinates and the layer; it falls back to the display value when there is no precise copy.
 - Full-screen button; portrait / landscape layouts; touch-sized buttons.
+- **Band layers:** the menu lists the layer's `views`, and any band can be shown on its own.
+  - RGB view: each band stretched over its `range` (p2-p98 by default), with a slider per band to adjust it.
+  - Normalised difference view: (a - b) / (a + b) computed in the shader from the two bands' values, clipped to
+    -1..1, no data where a band is missing or a + b <= 0; greys by default.
+  - The value readout shows every band's value at the tapped cell, and the view's computed value.
+  - The synthetic store gets a small band layer (a made-up 4-band image: red, green, blue, nir from its terrain,
+    snow and land cover, so snow looks white in true colour), so the checks below have one to test.
 - **Done when** a headless check (`tests/viewer/check_interface.js`) on the synthetic store covers:
   - every layer and date draws;
   - the categorical legend shows 5 classes;
@@ -431,6 +443,8 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
   - forced resolution changes the drawn cell size;
   - the slider changes the heights;
   - tapping a cell shows its exact float64 value (it matches the source to all digits);
+  - the synthetic band layer draws in true colour and as a normalised difference, and tapping a cell shows the
+    same (a - b) / (a + b) as Python computes from `store.read(key, band=...)`;
   - portrait and landscape layouts;
   - no console errors.
 
@@ -480,6 +494,9 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
 - Write `RELEASING.md`: the exact steps for TestPyPI and then PyPI (trusted publishing from GitHub Actions or an
   API token), the GitHub repo creation, and the version bump.
 - **Do not** upload, push or create repos: add a QUESTIONS.md entry asking Anant for the OK and the account details.
+- The Banner Summit bundle (QUESTIONS Q7: zarrscape's own release) is attached to the release under the tag
+  `banner-summit-data-v1` once the repo is public; RELEASING.md lists that step, and the slow internet test of
+  `banner_summit()` runs after it.
 - **Done when:**
   - the fresh-venv test passes;
   - the slow CI job (manual trigger) is green;

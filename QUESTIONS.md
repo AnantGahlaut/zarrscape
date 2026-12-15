@@ -28,7 +28,7 @@ Context: only Anant can create the PyPI and TestPyPI accounts, both with 2FA.
 Options: A: trusted publishing from GitHub Actions (no token on the laptop) · B: an API token.
 Recommendation: A (it needs the GitHub repo from Q1 first).
 Blocking: the release only.
-**Answer:**
+**Answer (2026-12-14):** A, trusted publishing from GitHub Actions (Anant creates the PyPI and TestPyPI accounts and registers the repo).
 
 ## Q3 (2026-12-13, planning): push to a private GitHub repo early, so CI runs on all three systems?
 Context: a local check can only test Windows (this laptop). The GitHub workflow tests Windows, Linux and macOS with
@@ -58,7 +58,7 @@ store checks extents separately.
 Options: A: cells only (shapes may differ) · B: cells and shape.
 Recommendation: A. A1's comment now says so.
 Blocking: nothing (WP3 builds on A; easy to tighten if Anant prefers B).
-**Answer:**
+**Answer (2026-12-14):** A, cells only; shapes may differ.
 
 ## Q6 (2026-12-13, WP3): four small corrections to the WP3 spec, found by the review
 Context: the WP3 review found these places where the code and TASKS.md differ. The code's choice is applied and
@@ -73,7 +73,7 @@ TASKS.md / PLAN.md now say so; each is easy to change back.
    WP4 with the readers.
 Recommendation: keep all four.
 Blocking: nothing.
-**Answer:**
+**Answer (2026-12-14):** keep all four.
 
 ## Q7 (2026-12-14, WP5): where does the Banner Summit data bundle live?
 Context: `zs.examples.banner_summit()` needs about 105 MB of public data (3 m LiDAR DEM and March 2021 snow depth,
@@ -84,5 +84,5 @@ step of WP12) · B: a separate small public repo now (e.g. `zarrscape-data`) · 
 (not recommended: it exists for the poster's QR code) · later, Zenodo for a citable DOI.
 Recommendation: A. Until then the example and its tests run from a local copy; only the slow internet test waits.
 Blocking: the slow internet test only.
-**Answer:**
+**Answer (2026-12-14):** A, zarrscape's own GitHub release (tag `banner-summit-data-v1`), uploaded when the repo goes public for v0.1 (a step of WP12).
 

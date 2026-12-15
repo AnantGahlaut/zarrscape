@@ -539,8 +539,9 @@ def test_a_small_layer_on_a_big_base_reads_only_near_its_area(tmp_path):
 
     small = Grid(UTM_11N, (10.0, 0, 607000.0, 0, -10.0, 4993000.0), (10, 10))
     store.add_layer("small", (Counting(), small))
-    # 16 pieces of 256 x 256 on level 0: only the one holding the small area reads the source (scan + write)
-    assert len(reads) == 2
+    # 16 pieces of 256 x 256 on level 0: only the one holding the small area reads the source, once (the scan's
+    # block is kept for level 0, PLAN D32)
+    assert len(reads) == 1
     values = store.read("small")
     assert np.nansum(values) == 100.0
 
@@ -556,7 +557,9 @@ def test_a_build_from_a_file_killed_part_way_resumes_to_the_same_store_and_a_cha
     script.write_text(
         "import os, sys\n"
         "import zarrscape.readers as readers\n"
+        "import zarrscape.store\n"
         "from zarrscape.store import Store\n"
+        "zarrscape.store.KEEP_SCAN_BYTES = 0\n"  # level 0 reads the file again, so a read can crash it
         "original = readers.MappedRaster.__getitem__\n"
         "reads = [0]\n"
         "def crashing(self, key):\n"
@@ -645,7 +648,7 @@ def test_a_rebuild_needs_what_the_recipe_could_not_keep(site):
         site.rebuild_layer("ones@2021-03-15", source=np.ones((300, 300)), date="2022-01-01")
 
 
-def test_a_failed_layer_rebuild_leaves_the_old_layer_and_resumes(site, monkeypatch):
+def test_a_failed_layer_rebuild_leaves_the_old_layer_and_resumes(site, monkeypatch, read_twice):
     before = site.read("ramp", precise=True)
     with pytest.raises(ValueError, match="nearest are 20 m and 30 m"):
         site.rebuild_layer("ramp", resolution=25)
@@ -963,7 +966,7 @@ def test_a_relative_source_is_saved_as_a_full_path(tmp_path, monkeypatch):
     assert store.read("again", precise=True)[0, 0] == 1000.0  # still the first folder's file
 
 
-def test_resuming_a_changed_array_with_the_same_range_is_refused(tmp_path):
+def test_resuming_a_changed_array_with_the_same_range_is_refused(tmp_path, read_twice):
     grid = Grid(UTM_11N, (10.0, 0, 600000.0, 0, -10.0, 5000000.0), (300, 300))
     store = Store.create(tmp_path / "s.zarr", (hills(300, 300), grid), tiles_per_shard=1)
     original = np.random.default_rng(0).normal(size=(300, 300))
@@ -989,7 +992,7 @@ def test_resuming_a_changed_array_with_the_same_range_is_refused(tmp_path):
         store.add_layer("noise", corrected, workers=1)
 
 
-def test_a_crashed_rebuild_never_leaves_holes_in_a_new_layer_of_the_same_name(site, monkeypatch):
+def test_a_crashed_rebuild_never_leaves_holes_in_a_new_layer_of_the_same_name(site, monkeypatch, read_twice):
     original = MappedRaster.__getitem__
     reads = [0]
 

@@ -471,7 +471,14 @@ class GiantScene:
                 )
                 metadata = array.metadata.to_buffer_dict(default_buffer_prototype())["zarr.json"].to_bytes()
                 documents[f"{key}/{number}/zarr.json"] = metadata
-                levels.append({"path": f"{key}/{number}", "cell": cell, "shape": list(shape)})
+                levels.append(
+                    {
+                        "path": f"{key}/{number}",
+                        "cell": cell,
+                        "shape": list(shape),
+                        "tiles_per_shard": GIANT_TILES_PER_SHARD,  # every level lists its own (PLAN D30)
+                    }
+                )
             layers.append(
                 {
                     "key": key,
@@ -677,7 +684,8 @@ def _parse_range(header: str | None, length: int) -> tuple[int, int, bool] | Non
 
 # ---------------------------------------------------------------------- Banner Summit, Idaho
 # a small bundle of public data, attached to a GitHub Release (PLAN D27); its README lists the sources and citations
-BANNER_RELEASE = "https://github.com/AnantGahlaut/snow-depth-agu2026/releases/download/banner-summit-data-v1/"
+# zarrscape's own release (QUESTIONS Q7); the bundle is attached there when the repository goes public (WP12)
+BANNER_RELEASE = "https://github.com/AnantGahlaut/zarrscape/releases/download/banner-summit-data-v1/"
 BANNER_FILES = {
     "banner_summit_dem_3m_dm.tif": "49fce9a2df70a55a5f13feeec277125f7d65ba8c6b6d30e4b46556166dfd4862",
     "banner_summit_snow_depth_2021-03-15_3m_mm.tif": "89f856e84ebb756c0e0e8d347324100291633c43938226beaf06bfd918607284",

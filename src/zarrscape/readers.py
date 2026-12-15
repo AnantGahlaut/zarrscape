@@ -14,6 +14,7 @@ reprojected in a single piece to floating-point noise, and is bit-identical howe
 import base64
 import json
 import math
+import numbers
 import re
 import threading
 import xml.etree.ElementTree as ElementTree
@@ -170,24 +171,36 @@ def open_bands(source: Any, *, bands: Any = "all") -> list[Raster]:
             raise ValueError("bands= picks the bands of one file; with a list of sources, list just the ones you want")
         return _open_each(source)
     if type(source).__name__ == "DataArray" and type(source).__module__.startswith("xarray") and source.ndim == 3:
-        y_name, x_name = _xarray_dimensions(source.isel({source.dims[0]: 0}))
-        band_name = next(str(dim) for dim in source.dims if str(dim) not in (y_name, x_name))
-        numbers = _band_numbers(bands, source.sizes[band_name], "the DataArray")
-        rasters = _open_each([source.isel({band_name: number - 1}) for number in numbers])
-        if band_name in source.coords:
-            # the band coordinate's labels name the bands ("red", ...; numbers become "band 1", ...)
-            for raster, number in zip(rasters, numbers, strict=True):
-                label = source.coords[band_name].values[number - 1].item()
-                raster.description = label if isinstance(label, str) else f"band {label}"
+        band_name = _xarray_band_dimension(source)
+        picked = _band_numbers(bands, source.sizes[band_name], "the DataArray")
+        rasters = _open_each([source.isel({band_name: number - 1}) for number in picked])
+        for raster, number in zip(rasters, picked, strict=True):
+            # the band coordinate's labels name the bands ("red", ...); numbers, or no labels, give "band <n>"
+            label = source.coords[band_name].values[number - 1].item() if band_name in source.coords else number
+            raster.description = label if isinstance(label, str) else f"band {label}"
         return rasters
     if isinstance(source, str | Path):
         environment = {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"} if "://" in str(source) else {}
         with rasterio.Env(**environment), rasterio.open(source) as dataset:
             count = dataset.count
-        return _open_each([(source, number) for number in _band_numbers(bands, count, str(source))])
+        # a band the file doesn't name is called by its number in the file ("band 4"), whatever was picked
+        return _open_each([(source, number) for number in _band_numbers(bands, count, str(source))], one_file=True)
     raise ValueError(
         "a band layer's source is a multi-band file or URL, a 3D xarray DataArray, or a list of single-band sources"
     )
+
+
+def _file_stem(source: str | Path) -> str:
+    """Give a file's or URL's name without its folder, suffix or query (".../B03.tif?x=1" gives "B03")."""
+    return Path(str(source).split("?")[0]).stem
+
+
+def _xarray_band_dimension(data_array: Any) -> str:
+    """Find a 3D DataArray's band dimension: the one that isn't y or x by name, else the first."""
+    dims = [str(dim) for dim in data_array.dims]
+    spatial = [dim for dim in dims if dim.lower() in X_NAMES or dim.lower() in Y_NAMES]
+    others = [dim for dim in dims if dim not in spatial]
+    return others[0] if len(spatial) == 2 and len(others) == 1 else dims[0]
 
 
 def _band_numbers(bands: Any, count: int, name: str) -> list[int]:
@@ -196,20 +209,28 @@ def _band_numbers(bands: Any, count: int, name: str) -> list[int]:
         if bands != "all":
             raise ValueError(f"bands must be 'all' or a list of band numbers; got {bands!r}")
         return list(range(1, count + 1))
-    numbers = [int(number) for number in bands]
-    if not numbers or any(not 1 <= number <= count for number in numbers):
+    picked = [int(number) for number in bands]
+    if not picked or any(not 1 <= number <= count for number in picked):
         raise ValueError(f"{name} has bands 1 to {count}; got {list(bands)}")
-    return numbers
+    return picked
 
 
-def _open_each(sources: list[Any]) -> list[Raster]:
-    """Open single-band sources (``(path, band)``, paths, ``(array, Grid)``, DataArrays); close all on failure."""
+def _open_each(sources: list[Any], one_file: bool = False) -> list[Raster]:
+    """Open single-band sources (``(path, band)``, paths, ``(array, Grid)``, DataArrays); close all on failure.
+
+    A band its file doesn't name is called "<file> band <n>", or "band <n>" when all come from ``one_file``.
+    """
     rasters: list[Raster] = []
     try:
         for item in sources:
             pair = isinstance(item, tuple) and len(item) == 2
-            if pair and isinstance(item[0], str | Path) and isinstance(item[1], int) and not isinstance(item[1], bool):
-                rasters.append(open_file(item[0], band=item[1]))
+            whole = pair and isinstance(item[1], numbers.Integral) and not isinstance(item[1], bool | np.bool_)
+            if pair and isinstance(item[0], str | Path) and whole:
+                file_band = open_file(item[0], band=int(item[1]))  # NumPy integers too
+                # a band the file doesn't name: its file and number (several files can each have a band 1)
+                place = "" if one_file else f"{_file_stem(item[0])} "
+                file_band.description = file_band.description or f"{place}band {file_band.band}"
+                rasters.append(file_band)
                 continue
             raster = open_raster(item)
             if raster is None:
@@ -218,7 +239,7 @@ def _open_each(sources: list[Any]) -> list[Raster]:
                     "a CRS"
                 )
             if raster.description is None and isinstance(item, str | Path):
-                raster.description = Path(str(item).split("?")[0]).stem  # e.g. "B03" for ".../B03.tif"
+                raster.description = _file_stem(item)  # e.g. "B03" for ".../B03.tif"
             if raster.description is None and type(item).__name__ == "DataArray" and isinstance(item.name, str):
                 raster.description = item.name
             rasters.append(raster)

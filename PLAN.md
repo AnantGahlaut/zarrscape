@@ -319,7 +319,8 @@ This replaces the mixed way of working agreed earlier the same day.
 | D28 | Satellite images in v0 | single-band layers (snow index NDSI, near-infrared); true colour comes with the RGB kind in 0.2 (D12) (Anant, 2026-12-14) |
 | D29 | Multi-band layers (replaces D28; RGB moves into v0, changing D12) | kind `"bands"`: one array per level shaped (band, y, x), each tile one band of a 256 x 256 area, so the viewer fetches only the bands it shows; each band has its own int16 scale and offset and statistics; `views` name ways to show them: 1 band (a colour scale), 2 bands (a normalised difference, e.g. NDSI, computed live) or 3 bands (RGB with a brightness stretch per band); no precise copy by default (Anant, 2026-12-14) |
 | D30 | Shard size per array | each array's tiles per shard is the largest power of two up to the store's (64) that still gives at least 16 shards, so a medium-sized layer is built on all cores; each level lists its own (Anant, 2026-12-14) |
-| D31 | Default gzip level | 1 (was 6): on real tiles it compresses about 5 x faster for 1-3 % bigger files (int16 ratio 1.42 vs 1.43); any level 1-9 can still be chosen per store. Found while making medium builds 3 x faster (WP5b; Anant to confirm, 2026-12-14) |
+| D31 | Default gzip level | 1 (was 6): on real tiles it compresses about 5 x faster for 1-3 % bigger files (int16 ratio 1.42 vs 1.43); any level 1-9 can still be chosen per store. Found while making medium builds 3 x faster (WP5b) (Anant, 2026-12-14) |
+| D32 | Reading a layer once | a layer whose scanned values fit in memory (2 GB, and at most an eighth of the machine's) keeps the scan's blocks for level 0, so its file is read once (two 100 MB files: about 3.9 x faster than before WP5b instead of 3.2 x); a bigger layer is read again piece by piece, so memory stays bounded whatever the size (D22) (Anant, 2026-12-14) |
 
 **Still to decide (before Dec 27):**
 

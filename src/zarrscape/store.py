@@ -18,6 +18,7 @@ rounded int16 codes). A build that stops part-way resumes where it stopped.
 import hashlib
 import json
 import math
+import numbers
 import os
 import random
 import re
@@ -78,6 +79,9 @@ BASE_KEY = "base"
 SAMPLE_SIZE = 1_000_000  # cells sampled for the colour statistics (min and max are exact)
 PIECE_SIZE = 4096  # a worker reads, packs and writes this many cells per side at a time
 BYTES_PER_PIECE_CELL = 40  # a worker's peak memory per cell of its piece (measured: about 32 bytes)
+# a layer whose scanned values fit in this much memory (and in an eighth of the machine's) is read only once: the scan
+# keeps its blocks for level 0 (PLAN D32); a bigger layer is read again, piece by piece, in bounded memory
+KEEP_SCAN_BYTES = 2 * 1024**3
 EMPTY_TILE = 2**64 - 1  # a sharding-index entry for a tile that isn't stored
 PART_SOURCE_CELLS = 16_777_216  # explicit levels read level 0 in parts of at most this many cells
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -234,6 +238,8 @@ class Store:
             raise ValueError(f"tiles_per_shard must be a power of two (1, 2, 4, ..., 64), got {tiles_per_shard}")
         if not 1 <= compression_level <= 9:
             raise ValueError(f"compression_level must be 1 to 9, got {compression_level}")
+        if base_kind == "bands":
+            raise ValueError("the base is one band (e.g. terrain); add several bands with add_layer(kind='bands')")
         raster = open_raster(base, band=band)
         if raster is None:
             raise ValueError(
@@ -500,7 +506,7 @@ class Store:
         precise : bool, optional
             Keep a full-precision copy of level 0 (PLAN D14): the source's own values and type when nothing changes
             them (an exact copy, or a method that keeps source values), else floats. Default: yes, except for band
-            layers (PLAN D29).
+            layers (PLAN D29), whose copy (if asked for) is float64 with NaN for no data, whatever the files' type.
         transform : callable, optional
             A function applied to every block of values (after ``scale`` and ``offset``); it isn't saved with the
             store, so a rebuild needs it again.
@@ -592,7 +598,7 @@ class Store:
             for raster in rasters:
                 _set_nodata(raster, nodata)
             info = kind_info(kind)
-            grid, resolution_note = choose_layer_grid(rasters[0], self._grid, resolution=resolution)
+            grid, resolution_note = _grid_of_bands(rasters, self._grid, resolution)
             methods = []
             resampling_notes = []
             for raster in rasters:
@@ -742,7 +748,7 @@ class Store:
         if not precise:
             precise_dtype = None
         elif values_unchanged and keeps_source_type:
-            precise_dtype = source_dtype
+            precise_dtype = np.dtype(source_dtype.name)  # e.g. ">f8" becomes "float64"
         else:
             precise_dtype = np.dtype("float64")
 
@@ -773,7 +779,7 @@ class Store:
         recipe = {
             "source": rasters[0].name if len(rasters) == 1 else [raster.name for raster in rasters],
             "source_file": rasters[0].identity if len(rasters) == 1 else [raster.identity for raster in rasters],
-            "band": arguments["band"] if len(rasters) == 1 else [raster.band for raster in rasters],
+            "band": arguments["band"] if band_names is None else [raster.band for raster in rasters],
             **notes,
             "kind": kind,
             "coarsen": method,
@@ -1071,7 +1077,7 @@ class Store:
                     source, kind=choices["kind"], band=choices["band"], bands=choices["bands"], grid=new_base
                 )
                 try:
-                    grid, _ = choose_layer_grid(rasters[0], new_base, resolution=choices["resolution"])
+                    grid, _ = _grid_of_bands(rasters, new_base, choices["resolution"])
                     _level_cells(choices["levels"], grid.cell[0])
                 finally:
                     for raster in rasters:
@@ -1418,12 +1424,12 @@ class _TemporaryLevel:
         self.folder = folder
         self.shape = shape
         self.chunk = chunk
-        folder.mkdir(parents=True, exist_ok=True)
 
     def save(self, row: int, col: int, values: NDArray[np.float64]) -> Path | None:
         """Write the chunk whose top-left cell is (row, col); None (and nothing written) if it has no data."""
         if not np.isfinite(values).any():
             return None
+        self.folder.mkdir(parents=True, exist_ok=True)
         path = self.folder / f"{row // self.chunk}_{col // self.chunk}.npy"
         np.save(path, values)
         return path
@@ -1515,6 +1521,14 @@ class _LayerBuilder:
         self.class_values: list[float] = []
         self.fingerprints: list[str] = []
         self.progress_lock = threading.Lock()
+        # the scan's blocks, kept for level 0 when the whole layer fits (PLAN D32); the source's own values are kept
+        # too only for an integer precise copy (a float one is made from the prepared values)
+        self.keep_source = precise_dtype is not None and np.issubdtype(precise_dtype, np.integer)
+        cell_bytes = self.band_count * (8 + (np.dtype(values.dtype).itemsize if self.keep_source else 0))
+        self.keep_scan = layer_grid.shape[0] * layer_grid.shape[1] * cell_bytes <= min(
+            KEEP_SCAN_BYTES, _total_memory() // 8
+        )
+        self.kept: dict[tuple[int, int], tuple[NDArray[Any], NDArray[np.float64]]] = {}
         # each level's cells, as a whole multiple of level 0's: 1, 2, 4, ... (auto) or the user's list
         self.explicit_levels = level_cells is not None
         if level_cells is None:
@@ -1606,8 +1620,8 @@ class _LayerBuilder:
     def _start(self, resume: bool) -> bool:
         """Start fresh (returns True), or check an unfinished build of this layer has the same settings and resume it.
 
-        Resuming also clears any half-written file a hard stop left behind (Zarr writes ``*.partial`` files, then
-        renames them).
+        Resuming also clears any half-written file a hard stop left behind (shards are written as ``*.partial`` files,
+        then renamed), and ends a progress line a crash cut short, so the next line isn't joined to it.
         """
         settings_file = self.build_folder / "settings.json"
         settings = {
@@ -1630,6 +1644,10 @@ class _LayerBuilder:
             for folder in (self.store.path / self.folder, self.build_folder):
                 for leftover in folder.rglob("*.partial"):
                     leftover.unlink()
+            progress = self.build_folder / "progress.txt"
+            if progress.is_file() and not progress.read_bytes().endswith(b"\n") and progress.stat().st_size:
+                with progress.open("a", encoding="utf-8") as ending:
+                    ending.write("\n")
             return False
         shutil.rmtree(self.build_folder, ignore_errors=True)
         shutil.rmtree(self.store.path / self.folder, ignore_errors=True)
@@ -1672,18 +1690,30 @@ class _LayerBuilder:
         whole_lines = progress.read_text(encoding="utf-8", errors="replace").split("\n")[:-1]
         return {line for line in whole_lines if line}
 
+    def _sync_progress(self) -> None:
+        """Make sure every recorded shard is on the disk (once per level, before that level's inputs are deleted)."""
+        with self.progress_lock:
+            _sync(self.build_folder / "progress.txt")
+
     def _mark_done(self, shard_name: str) -> None:
         """Record one finished shard.
 
         The shard's files are already on the disk (synced), so this line needs no sync of its own: losing it in a
-        crash only means writing that shard again. (Syncing here, under the lock, made the workers wait in turn.)
+        crash only means writing that shard again, from inputs that are kept until the whole level's lines are synced
+        (:meth:`_sync_progress`). Syncing every line, under the lock, made the workers wait in turn.
         """
         with self.progress_lock, (self.build_folder / "progress.txt").open("a", encoding="utf-8") as progress:
             progress.write(shard_name + "\n")
 
     # ---- reading blocks
     def _source_block(self, rows: slice, cols: slice) -> tuple[NDArray[Any], NDArray[np.float64]]:
-        """Read one block of the source as (band, rows, cols): its own values, and the layer's values (prepared)."""
+        """Read one block of the source as (band, rows, cols): its own values, and the layer's values (prepared).
+
+        A block the scan kept is handed over instead (once; its memory is freed as level 0 uses it).
+        """
+        kept = self.kept.pop((rows.start, cols.start), None)
+        if kept is not None:
+            return kept
         source = np.asarray(self.values[rows, cols])
         if source.ndim == 2:
             source = source[np.newaxis]
@@ -1708,13 +1738,21 @@ class _LayerBuilder:
         share = min(1.0, SAMPLE_SIZE / total_cells)
         categorical = self.info.name == "categorical"
 
+        # a resumed build doesn't keep the blocks of level-0 shards it already wrote
+        done = self._done_shards()
+        shard_size = self.shard_sizes[0]
+
         def scan_piece(piece: tuple[slice, slice]) -> tuple[list[_PieceScan], str]:
             rows, cols = piece
             if not self._piece_has_data(0, rows, cols):
                 return [_PieceScan.empty() for _ in range(self.band_count)], ""
-            _, block = self._source_block(rows, cols)
+            source, block = self._source_block(rows, cols)
             if np.isinf(block).any():
                 raise ValueError(f"layer {self.key!r} contains infinity; use NaN or nodata for no data")
+            shard_name = f"0 {rows.start - rows.start % shard_size} {cols.start - cols.start % shard_size}"
+            if self.keep_scan and shard_name not in done:
+                kept_source = source if self.keep_source else source[:0]  # an empty stand-in when not needed
+                self.kept[(rows.start, cols.start)] = (kept_source, block)
             fingerprint = hashlib.blake2b(np.ascontiguousarray(block).data, digest_size=16).hexdigest()
             scans = []
             for band_number, band in enumerate(block):
@@ -1734,7 +1772,8 @@ class _LayerBuilder:
                     if len(classes) > 65_533:
                         raise ValueError(f"layer {self.key!r} has more classes than int16 holds")
                 # a sample that doesn't depend on which worker read which piece first
-                generator = np.random.default_rng([rows.start, cols.start, band_number])
+                seed = [rows.start, cols.start] if self.band_count == 1 else [rows.start, cols.start, band_number]
+                generator = np.random.default_rng(seed)
                 take = min(with_data.size, max(1, math.ceil(with_data.size * share)))
                 sample = generator.choice(with_data, size=take, replace=False)
                 scans.append(
@@ -1865,7 +1904,9 @@ class _LayerBuilder:
 
         self._write_shards(number, write_piece, open_files)
         if this_level is not None:
-            # this level's full-precision values were only needed to build it and the next one
+            # this level's full-precision values were only needed to build it and the next one; its progress lines
+            # must be on the disk first, or a power cut could lose them and leave nothing to rewrite its shards from
+            self._sync_progress()
             shutil.rmtree(this_level.folder, ignore_errors=True)
 
     def _write_explicit_level(self, number: int, path: str, scales: list[tuple[float, float]]) -> None:
@@ -2065,6 +2106,16 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _rebuildable_band(item: Any) -> Any:
+    """Keep one source of a band layer's list: a path or URL, or ``[path, band]`` (the band as a plain number)."""
+    if not (isinstance(item, tuple) and len(item) == 2):
+        return _rebuildable(item)
+    path = _rebuildable(item[0])
+    if path is None or not isinstance(item[1], numbers.Integral) or isinstance(item[1], bool | np.bool_):
+        return None  # e.g. (array, Grid): given again at a rebuild
+    return [path, int(item[1])]
+
+
 def _saved_source(saved: Any) -> Any:
     """Turn a recipe's saved source back into what add_layer takes (a list's ``[path, band]`` pairs become tuples)."""
     if isinstance(saved, list):
@@ -2196,18 +2247,29 @@ def _rebuildable(source: Any) -> Any:
     path, so a rebuild from another folder still finds the same file.
     """
     if isinstance(source, list):
-        kept = [
-            [_rebuildable(item[0]), item[1]] if isinstance(item, tuple) and len(item) == 2 else _rebuildable(item)
-            for item in source
-        ]
-        missing = any(item is None or (isinstance(item, list) and item[0] is None) for item in kept)
-        return None if missing else kept
+        kept = [_rebuildable_band(item) for item in source]
+        return None if any(item is None for item in kept) else kept
     if not isinstance(source, str | Path):
         return None
     text = str(source)
     if "://" in text or text.startswith("/vsi") or not Path(text).exists():
         return text
     return str(Path(text).resolve())
+
+
+def _grid_of_bands(rasters: list[Raster], base: Grid, resolution: Any) -> tuple[Grid, str]:
+    """Choose a layer's grid: the first band sets the cells; the grid reaches the far edges of every band.
+
+    Every layer grid starts at the base's top-left corner, so the union of the bands' grids is the largest number of
+    rows and of columns. Each band must overlap the base (as a one-band layer must).
+    """
+    grid, note = choose_layer_grid(rasters[0], base, resolution=resolution)
+    rows, cols = grid.shape
+    for raster in rasters[1:]:
+        band_grid, _ = choose_layer_grid(raster, base, resolution=grid.cell[0])
+        rows = max(rows, band_grid.shape[0])
+        cols = max(cols, band_grid.shape[1])
+    return Grid(grid.crs, grid.transform, (rows, cols)), note
 
 
 def _open_layer_source(source: Any, *, kind: str, band: int, bands: Any, grid: Grid) -> list[Raster]:
@@ -2254,6 +2316,8 @@ def _views(views: dict[str, Any] | None, names: list[str]) -> dict[str, dict[str
         unknown = [band for band in bands if band not in names]
         if unknown:
             raise ValueError(f"view {view!r} names bands this layer doesn't have: {unknown}; its bands are {names}")
+        if len(set(bands)) != len(bands):
+            raise ValueError(f"view {view!r} uses a band twice: {bands}")
         checked[str(view)] = {"type": VIEW_TYPES[len(bands)], "bands": bands}
     return checked
 

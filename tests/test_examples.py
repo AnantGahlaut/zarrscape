@@ -123,7 +123,7 @@ def test_the_giant_scene_describes_20_levels_of_a_1000_km_scene_at_1_cm(giant):
     assert [layer["key"] for layer in description["layers"]] == ["base", "pattern"]
     levels = description["layers"][0]["levels"]
     assert len(levels) == 20
-    assert levels[0] == {"path": "base/0", "cell": 0.01, "shape": [100_000_000, 100_000_000]}
+    assert levels[0] == {"path": "base/0", "cell": 0.01, "shape": [100_000_000, 100_000_000], "tiles_per_shard": 64}
     assert levels[19]["shape"] == [191, 191] and levels[19]["cell"] == pytest.approx(5242.88)
     assert description["ground"] == "base" and description["tiles_per_shard"] == 64
 
@@ -162,6 +162,10 @@ def test_plain_zarr_reads_a_shard_downloaded_from_the_giant_scene(giant, tmp_pat
     (folder / "base/16/c/0/0").write_bytes(fetch(f"{giant.url}/base/16/c/0/0")[2])
     level = zarr.open_array(folder / "base" / "16", mode="r")
     assert level.shape == (1526, 1526)
+    # zarrscape.json lists each level's shard size, as for any store, and it matches the Zarr metadata
+    description = json.loads(fetch(f"{giant.url}/zarrscape.json")[2])
+    for layer in description["layers"]:
+        assert {entry["tiles_per_shard"] for entry in layer["levels"]} == {level.shards[0] // 256}
     expected = np.block([[giant.tile("base", 16, row, col) for col in range(6)] for row in range(6)])[:1526, :1526]
     assert np.array_equal(level[:, :], expected)
     assert level.attrs["scale_factor"] == 0.02

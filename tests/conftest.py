@@ -66,3 +66,14 @@ def file_server(tmp_path):
     for server in running:
         server.kill()
         server.wait()
+
+
+@pytest.fixture
+def read_twice(monkeypatch):
+    """Build as for a layer too big to keep its scanned blocks: level 0 reads the source again (PLAN D32).
+
+    Tests that make a source read fail part-way through writing need it: a kept layer isn't read again.
+    """
+    import zarrscape.store
+
+    monkeypatch.setattr(zarrscape.store, "KEEP_SCAN_BYTES", 0)

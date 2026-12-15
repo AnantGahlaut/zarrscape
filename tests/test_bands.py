@@ -252,3 +252,68 @@ def test_band_sources_that_cant_be_used_are_refused(base, image):
     with pytest.raises(ValueError, match="has no place on Earth"):
         base.add_layer("bad", [image, np.zeros((ROWS, COLS))], kind="bands")
     assert [layer["key"] for layer in base.layers] == ["base"]
+
+
+def test_a_band_layer_reaches_every_bands_far_edges_and_refuses_a_band_off_the_base(base, tmp_path):
+    full = write(tmp_path / "full.tif", five_bands()[:1], 10)
+    small = write(tmp_path / "small.tif", five_bands(rows=100, cols=80)[1:2], 10)
+    for order in ([small, full], [full, small]):
+        base.add_layer("both", order, kind="bands")
+        layer = layer_of(base, "both")
+        assert layer["levels"][0]["shape"] == [ROWS, COLS]  # the full band isn't cut to the small one
+        full_band = base.read("both", band="full")
+        assert np.max(np.abs(full_band - five_bands()[0])) <= layer["bands"][order.index(full)]["scale_factor"] / 2
+        assert np.isnan(base.read("both", band="small")[100:, :]).all()
+        base.remove_layer("both")
+    far_away = tmp_path / "far.tif"
+    with rasterio.open(
+        far_away,
+        "w",
+        driver="GTiff",
+        height=10,
+        width=10,
+        count=1,
+        dtype="uint16",
+        crs="EPSG:32611",
+        transform=from_origin(CORNER[0] + 50_000, CORNER[1], 10, 10),
+    ) as dataset:
+        dataset.write(np.ones((1, 10, 10), dtype="uint16"))
+    with pytest.raises(ValueError, match="doesn't overlap the base"):
+        base.add_layer("bad", [full, far_away], kind="bands")
+
+
+def test_unnamed_bands_are_named_by_their_number_in_the_file_and_recorded_in_the_recipe(base, tmp_path):
+    unnamed = write(tmp_path / "unnamed.tif", five_bands(), 10)
+    base.add_layer("picked", unnamed, kind="bands", bands=[4, 3, 2])
+    layer = layer_of(base, "picked")
+    assert [band["name"] for band in layer["bands"]] == ["band 4", "band 3", "band 2"]
+    assert np.max(np.abs(base.read("picked", band="band 4") - five_bands()[3])) <= layer["bands"][0]["scale_factor"]
+    assert layer["recipe"]["band"] == [4, 3, 2]
+    base.add_layer("one", unnamed, kind="bands", bands=[5])
+    assert layer_of(base, "one")["recipe"]["band"] == [5]  # a band layer of one band still lists its file band
+    # NumPy integers work as band numbers too
+    base.add_layer("pair", [(unnamed, np.int64(2))], kind="bands")
+    assert [band["name"] for band in layer_of(base, "pair")["bands"]] == ["unnamed band 2"]
+
+
+def test_a_data_array_with_its_bands_last_or_unlabelled_is_read_band_by_band(base):
+    x = CORNER[0] + 5.0 + 10.0 * np.arange(COLS)
+    y = CORNER[1] - 5.0 - 10.0 * np.arange(ROWS)
+    bands_last = xarray.DataArray(
+        np.moveaxis(five_bands()[:3].astype("float32"), 0, -1),
+        dims=("y", "x", "band"),
+        coords={"y": y, "x": x},
+        name="reflectance",
+        attrs={"crs": "EPSG:32611"},
+    )
+    base.add_layer("last", bands_last, kind="bands")
+    layer = layer_of(base, "last")
+    assert [band["name"] for band in layer["bands"]] == ["band 1", "band 2", "band 3"]
+    assert np.max(np.abs(base.read("last", band="band 3") - five_bands()[2])) <= layer["bands"][2]["scale_factor"] / 2
+
+
+def test_a_view_cant_use_one_band_twice_and_the_base_is_never_a_band_layer(base, image, tmp_path):
+    with pytest.raises(ValueError, match="uses a band twice"):
+        base.add_layer("bad", image, kind="bands", views={"nothing": ["red", "red"]})
+    with pytest.raises(ValueError, match="the base is one band"):
+        Store.create(tmp_path / "bands_base.zarr", image, base_kind="bands")
