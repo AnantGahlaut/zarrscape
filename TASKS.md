@@ -464,6 +464,9 @@ Everything else is chosen in code and passed to the page in its address, so a co
 - **Tap or click a cell:** a small label with its exact value (the precise copy: two range requests; the display
   value when there is none), units and longitude / latitude, fading after a few seconds. A band layer shows every
   band's value and the view's computed value.
+- **Scale bar and north arrow** (requested 2026-12-15): a small length reference that updates with the zoom, in
+  round numbers (1 cm, 5 m, 10 km, ...), and an arrow pointing north that turns with the camera; next to the colour
+  bar; `scale=False` / `north=False` in code hide them.
 - **Hidden keys:** M (layer list on / off), R (reset the view), F (full screen), + / - (height exaggeration).
 - **Band layers:** an RGB view stretches each band over its `range` (p2-p98 by default); a normalised difference
   (a - b) / (a + b) is computed in the shader, clipped to -1..1, with no value where a band is missing or a + b <= 0.
@@ -479,6 +482,8 @@ Everything else is chosen in code and passed to the page in its address, so a co
   - tapping a cell shows its exact float64 value (it matches the source to all digits);
   - the band layer draws in true colour and as a normalised difference, and tapping a cell shows the same
     (a - b) / (a + b) as Python computes from `store.read(key, band=...)`;
+  - the scale bar's length matches the map (a probe of two points that distance apart) and the north arrow turns
+    with the camera;
   - portrait and landscape layouts; no console errors.
 
 ### WP9. Banner rebuilt with the package
