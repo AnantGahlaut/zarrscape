@@ -194,7 +194,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | ✅ 2026-12-14 |
 | 5b | Multi-band layers (RGB, band indexes) + shard sizes that use every core (PLAN D29-D32) | 4, 5 | ✅ 2026-12-14 |
 | **M1** | **check-in: a DEM in degrees + a 30 m layer → a valid store; a 20 GB store builds with small memory** | 4, 5 | |
-| 6 | server.py + viewing.py: local server with ranges, app window / tab / Jupyter | 3 | 🟨 2026-12-14 |
+| 6 | server.py + viewing.py: local server with ranges, app window / tab / Jupyter | 3 | ✅ 2026-12-15 |
 | 7 | viewer engine: per-tile detail, tile cache, precision, sharded reader | 5, 6 | ⬜ |
 | **M2** | **check-in: `zs.view()` opens a window; the 1,000 km / 1 cm scene zooms smoothly** | 6, 7 | |
 | 8 | viewer interface: menu from kinds, legends, categorical, dates, split view, forced resolution, exaggeration | 7 | ⬜ |

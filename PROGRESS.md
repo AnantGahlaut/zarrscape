@@ -380,3 +380,51 @@ backup of the history from before is kept off GitHub.
 - The CI runs linked above were removed with the old history (they pointed at its commits); each was green, as
   logged when it ran.
 
+
+## 2026-12-15 · WP6 server.py + viewing.py · ✅
+Built (PLAN D9, D33):
+- `zs.serve(store)` → a `Server` (Anant's choice: an object, not a bare URL): `.url`, `.store_url`, `.view_url`,
+  `.viewers`, `.close()`, a `with` block. A threaded server on 127.0.0.1 with byte ranges (206 / 416), HEAD and
+  OPTIONS, no caching, quiet logs. A local store is served at `/store/` beside the packaged viewer; for a store's
+  URL only the viewer is served and it reads the store directly.
+- Safety: it answers only requests addressed to 127.0.0.1 / localhost, serves only the store's and the viewer's own
+  files (`..`, encoded tricks, drives, links or junctions out of the store: 404), and sends no CORS for a local
+  store (QUESTIONS Q8); a busy port is refused with advice; `close()` ends open connections too.
+- `zs.view(store)` (module `viewing.py`, since a module named `view` would be hidden by the function): an app window
+  in Chrome, Edge, Chromium or Brave with its own profile in the cache folder (reserved before the browser starts,
+  one per open window), else a tab (with a warning giving the address if no browser opens); `inline=True` gives a
+  Jupyter frame. Scripts wait; interactive sessions and notebooks return at once.
+- Each viewer page keeps a presence connection open (`/_zarrscape/presence`); once every page has been closed for
+  5 s, the window's browser is ended (on macOS it would keep running without windows) and the server stops. Ctrl+C
+  ends the view and the script.
+- The giant test scene now uses the same server (with CORS, as its viewer runs on another port); the viewer folder
+  holds a placeholder page that lists a store's layers until WP7.
+
+Tests: 371 passed in the whole suite (+2 slow), coverage 98 %, on Windows, macOS and Linux. Among them:
+- test_byte_ranges_are_answered_like_cloud_storage (first bytes, a middle range, the last N bytes, 416);
+- test_only_the_stores_and_the_viewers_own_files_are_served and
+  test_a_link_inside_the_store_that_points_out_of_it_is_refused;
+- test_closing_stops_the_server_and_every_open_connection;
+- test_an_app_window_has_its_own_profile_and_closing_it_ends_the_view, test_a_reload_doesnt_end_the_view;
+- test_the_app_browser_is_found_in_the_usual_places_best_first (Windows, macOS, Linux paths, mocked);
+- test_the_viewer_page_reads_the_store_in_a_real_browser (headless Chrome, on every CI system);
+- CI installs the wheel in a fresh venv and fetches the viewer page from `zs.serve`.
+
+CI: https://github.com/AnantGahlaut/zarrscape/actions/runs/49476330439, green on every job (the first run on the
+public repo).
+
+Review: a fresh reviewer tried 30+ kinds of path tricks (none reached a file outside), compared the giant scene with
+its old server over 15 kinds of request, then found 10 problems and some nits; all fixed, among them:
+- on macOS, closing the window wouldn't have stopped the server (the browser keeps running): fixed with the
+  presence connection;
+- two quick `view()` calls could share one profile, and the second window lost its server;
+- `close()` left kept-alive connections answering;
+- on Windows a second server could silently share a busy port and answer for the first;
+- a page leaving mid-download printed tracebacks; odd paths and ranges dropped the connection without an answer;
+- a file shrinking while it was sent left the page waiting; a browser that failed to start left a server running;
+- no address was shown when no browser opened; snap Chromium can't use the profile (now skipped).
+Not done: the closing of a real, visible app window was not tested by a person on each system (the logic is tested
+with simulated windows and pages); that is part of the M2 check-in.
+
+Try it:
+`.venv\Scripts\python -c "import zarrscape as zs, zarrscape.examples as ex; zs.view(ex.synthetic('site.zarr', overwrite=True))"`
