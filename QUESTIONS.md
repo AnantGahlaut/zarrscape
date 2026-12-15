@@ -86,3 +86,13 @@ Recommendation: A. Until then the example and its tests run from a local copy; o
 Blocking: the slow internet test only.
 **Answer (2026-12-14):** A, zarrscape's own GitHub release (tag `banner-summit-data-v1`), uploaded when the repo goes public for v0.1 (a step of WP12).
 
+## Q8 (2026-12-14, WP6): no CORS on a local store's server
+Context: the approved WP6 design said the local server sends CORS headers ("pages from other addresses may read").
+The review showed that with `Access-Control-Allow-Origin: *`, any web page open in the same browser could read a
+served store once it guesses the port. The viewer and a local store come from the same address, so CORS isn't
+needed there; only the giant test scene (a viewer on another port reads it) keeps it. The server also answers only
+requests addressed to 127.0.0.1 or localhost (blocking DNS rebinding).
+Options: A: no CORS for local stores, CORS only for the giant scene (built) · B: CORS everywhere, as first planned.
+Recommendation: A.
+Blocking: nothing.
+**Answer:**

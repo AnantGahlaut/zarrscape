@@ -22,6 +22,8 @@
   <tbody></tbody>
 </table>
 <script type="module">
+  // tell zarrscape this page is open: it stops its local server once every viewer page is closed
+  if (["127.0.0.1", "localhost"].includes(location.hostname)) new EventSource("/_zarrscape/presence");
   const store = new URLSearchParams(location.search).get("store");
   const status = document.getElementById("status");
   if (!store) {

@@ -3,23 +3,29 @@
 ``zs.view("site.zarr")`` starts a local server (:func:`zarrscape.serve`) and opens the viewer:
 
 - in an **app window**: Chrome, Edge, Chromium or Brave in app mode (a window without tabs or an address bar), with
-  its own small browser profile in zarrscape's cache folder, so it never mixes with your own browsing and closing it
-  stops the server;
+  its own small browser profile in zarrscape's cache folder, so it never mixes with your own browsing;
 - in a **browser tab** when no such browser is installed, or with ``window="tab"``;
 - **inside a notebook** with ``inline=True``.
+
+Each viewer page keeps a small connection to the server open; once every page has been closed for a few seconds
+(a reload reconnects sooner), the window counts as closed: its browser is ended (on macOS it would keep running
+without windows) and the server stops.
 """
 
 import contextlib
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import warnings
 import webbrowser
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from zarrscape.examples import cache_folder
 from zarrscape.server import Server, serve
@@ -28,6 +34,9 @@ LOG = logging.getLogger("zarrscape")
 WINDOW_SIZE = (1280, 860)  # the app window's first size, in pixels
 INLINE_HEIGHT = 600  # the notebook frame's height, in pixels
 WAIT_STEP = 0.25  # seconds between checks while waiting
+CLOSED_AFTER = 5.0  # seconds without any viewer page before the view counts as closed (a reload reconnects sooner)
+START_TIMEOUT = 30.0  # seconds a browser that has already ended gets for its page to appear (it may have handed off)
+PROFILE_LOCK = "zarrscape-window.lock"  # held by zarrscape while a window uses the profile
 # app-mode browsers, best first: Windows (under Program Files or the user's local programs), macOS (.app bundles),
 # then commands on Linux (and anywhere else)
 WINDOWS_BROWSERS = (
@@ -36,7 +45,7 @@ WINDOWS_BROWSERS = (
     "Chromium/Application/chrome.exe",
     "BraveSoftware/Brave-Browser/Application/brave.exe",
 )
-WINDOWS_ROOTS = ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+WINDOWS_ROOTS = ("PROGRAMW6432", "PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
 MAC_APPLICATION_FOLDERS = (Path("/Applications"), Path.home() / "Applications")
 MAC_BROWSERS = (
     "Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -53,7 +62,6 @@ BROWSER_COMMANDS = (
     "chromium-browser",
     "brave-browser",
 )
-PROFILE_LOCKS = ("lockfile", "SingletonLock")  # what Chrome-like browsers leave in a profile while it is open
 
 
 def view(
@@ -71,16 +79,16 @@ def view(
     store : str, Path, Store
         A store's folder (or :class:`~zarrscape.Store`), or a store's URL (``http://`` or ``https://``).
     window : {"app", "tab"}, default "app"
-        "app" opens an app window (Chrome, Edge, Chromium or Brave in app mode), or a tab if none is installed;
+        "app" opens an app window (Chrome, Edge, Chromium or Brave in app mode), or a tab if none can be started;
         "tab" opens a tab of your default browser.
     inline : bool, default False
         Show the viewer inside a Jupyter notebook cell instead (needs IPython); no window opens.
     port : int, optional
         The local server's port; default: any free one.
     block : bool, optional
-        Wait until the window is closed (or Ctrl+C), then stop the server. Default: wait when run as a script,
-        return at once in an interactive session or a notebook (the server then keeps running in the background;
-        an app window still stops it when closed).
+        Wait until the view is closed (every viewer page closed, or Ctrl+C), then return. Default: wait when run as
+        a script, return at once in an interactive session or a notebook. Either way the server stops once every
+        viewer page has been closed.
 
     Returns
     -------
@@ -90,7 +98,10 @@ def view(
     Raises
     ------
     ValueError
-        For a ``window`` other than "app" or "tab", a folder that isn't a store, or ``inline`` without IPython.
+        For a ``window`` other than "app" or "tab", a folder that isn't a store, a port that can't be used, or
+        ``inline`` without IPython.
+    KeyboardInterrupt
+        After Ctrl+C while waiting (the window and the server are stopped first).
 
     Examples
     --------
@@ -109,29 +120,37 @@ def view(
         frame.server = server
         return frame
     server = serve(store, port=port)
-    browser = find_app_browser() if window == "app" else None
-    process = None
-    if browser is not None:
-        process = _open_app_window(browser, server.view_url)
-        # closing the window stops the server, whether or not anything waits for it
-        threading.Thread(target=_close_when_done, args=(process, server), name="zarrscape-window", daemon=True).start()
-    else:
-        if window == "app":
-            LOG.info("no Chrome, Edge, Chromium or Brave found: opening a browser tab instead")
-        webbrowser.open(server.view_url)
+    process, reservation = _open_window(window, server.view_url)
+    threading.Thread(target=_watch, args=(server, process, reservation), name="zarrscape-view", daemon=True).start()
     LOG.info("zarrscape is showing %s at %s", store, server.view_url)
     if block is None:
         block = not _interactive()
     if block:
-        _wait(server, process)
+        try:
+            while not server.closed:
+                _pause()
+        except KeyboardInterrupt:
+            _end(server, process, reservation)
+            raise
     return server
 
 
 def find_app_browser() -> Path | None:
-    """Find a browser with an app mode: Chrome, then Edge, then Chromium, then Brave (None if none is installed).
+    """Find a browser with an app mode: Chrome, then Edge, then Chromium, then Brave.
 
     Looks in the usual install places on Windows (Program Files, the user's local programs) and macOS
-    (Applications), and for the usual commands on Linux.
+    (Applications), and for the usual commands on Linux (leaving out snap packages, which can't use zarrscape's
+    browser profile).
+
+    Returns
+    -------
+    Path or None
+        The browser's program, or None if none is installed.
+
+    Examples
+    --------
+    >>> find_app_browser()  # doctest: +SKIP
+    WindowsPath('C:/Program Files/Google/Chrome/Application/chrome.exe')
     """
     for candidate in _browser_candidates():
         if candidate.is_file():
@@ -142,17 +161,56 @@ def find_app_browser() -> Path | None:
 def _browser_candidates() -> list[Path]:
     """List the places a browser with an app mode may be, best first, for this system."""
     if sys.platform == "win32":
-        roots = [Path(os.environ[name]) for name in WINDOWS_ROOTS if os.environ.get(name)]
+        roots: list[Path] = []
+        for name in WINDOWS_ROOTS:
+            if os.environ.get(name) and Path(os.environ[name]) not in roots:
+                roots.append(Path(os.environ[name]))
         return [root / relative for relative in WINDOWS_BROWSERS for root in roots]
     if sys.platform == "darwin":
         return [root / relative for relative in MAC_BROWSERS for root in MAC_APPLICATION_FOLDERS]
     found = [shutil.which(command) for command in BROWSER_COMMANDS]
-    return [Path(path) for path in found if path is not None]
+    return [Path(path) for path in found if path is not None and not _is_snap(Path(path))]
 
 
-def _open_app_window(browser: Path, url: str) -> subprocess.Popen[bytes]:
-    """Open the viewer in an app window with its own profile; the process ends when the window is closed."""
-    profile = _free_profile()
+def _is_snap(path: Path) -> bool:
+    """Whether a program is a snap package (its sandbox can't reach a profile in a hidden cache folder)."""
+    return path.as_posix().startswith("/snap/") or path.resolve().as_posix().startswith("/snap/")
+
+
+@dataclass
+class _Reservation:
+    """A browser profile zarrscape is using for one window: its folder, and the lock file held open meanwhile."""
+
+    folder: Path
+    lock: IO[bytes]
+
+    def release(self) -> None:
+        """Let other windows use the profile again."""
+        with contextlib.suppress(OSError):
+            self.lock.close()
+            if sys.platform == "win32":
+                (self.folder / PROFILE_LOCK).unlink()
+
+
+def _open_window(window: str, url: str) -> tuple[subprocess.Popen[bytes] | None, _Reservation | None]:
+    """Open an app window if asked and possible (its own profile), else a browser tab; give the window's process."""
+    browser = find_app_browser() if window == "app" else None
+    if browser is not None:
+        reservation = _reserve_profile()
+        try:
+            return _open_app_window(browser, url, reservation.folder), reservation
+        except OSError as error:
+            reservation.release()
+            warnings.warn(f"couldn't start {browser} ({error}); opening a browser tab instead", stacklevel=3)
+    elif window == "app":
+        LOG.info("no Chrome, Edge, Chromium or Brave found: opening a browser tab instead")
+    if not webbrowser.open(url):
+        warnings.warn(f"couldn't open a browser: open {url} yourself", stacklevel=3)
+    return None, None
+
+
+def _open_app_window(browser: Path, url: str, profile: Path) -> subprocess.Popen[bytes]:
+    """Open the viewer in an app window that uses ``profile``."""
     command = [
         str(browser),
         f"--app={url}",
@@ -164,53 +222,98 @@ def _open_app_window(browser: Path, url: str) -> subprocess.Popen[bytes]:
     return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _free_profile() -> Path:
-    """Choose a browser profile for the app window that no open window is using.
+def _reserve_profile() -> _Reservation:
+    """Choose a browser profile no other window is using, and hold it.
 
-    A profile in use would hand the new window to the browser already running it, and then closing the window
-    couldn't be noticed: so a second window at the same time gets a second profile.
+    A profile already open in a browser would hand the new window to that browser, and ending one window would end
+    both: so each window gets its own (``app-window``, ``app-window-2``, ...), held from before its browser starts.
     """
-    folder = cache_folder() / "app-window"
     number = 1
-    while _profile_in_use(folder):
+    while True:
+        folder = cache_folder() / ("app-window" if number == 1 else f"app-window-{number}")
+        if not _browser_has_it(folder):
+            lock = _take_lock(folder / PROFILE_LOCK)
+            if lock is not None:
+                return _Reservation(folder, lock)
         number += 1
-        folder = cache_folder() / f"app-window-{number}"
-    return folder
 
 
-def _profile_in_use(folder: Path) -> bool:
-    """Whether a browser has a profile open (its lock is there and, on Windows, can't be removed)."""
-    for name in PROFILE_LOCKS:
-        lock = folder / name
-        if not os.path.lexists(lock):
-            continue
-        if sys.platform != "win32":
-            return True
+def _take_lock(path: Path) -> IO[bytes] | None:
+    """Take a profile's zarrscape lock (held while the file stays open), or None if another window holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        # Windows can't remove a file that is open: a lock left by a window that ended can be removed, a held one not
         try:
-            lock.unlink()  # a running browser holds its lockfile open, so only a stale one can be removed
+            path.unlink(missing_ok=True)
+            return path.open("xb")
+        except OSError:
+            return None
+    import fcntl
+
+    lock = path.open("ab")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return None
+    return lock
+
+
+def _browser_has_it(folder: Path) -> bool:
+    """Whether a browser has a profile open: its lock is there and isn't left over from a browser that ended."""
+    lockfile = folder / "lockfile"  # Windows: held open by the browser, so it can't be removed while it runs
+    if lockfile.exists():
+        try:
+            lockfile.unlink()
         except OSError:
             return True
+    singleton = folder / "SingletonLock"  # macOS and Linux: a link naming "<computer>-<process id>"
+    if os.path.lexists(singleton):
+        if _running_here(os.readlink(singleton)):
+            return True
+        with contextlib.suppress(OSError):
+            singleton.unlink()
     return False
 
 
-def _close_when_done(process: subprocess.Popen[bytes], server: Server) -> None:
-    """Stop the server once the app window's browser has ended."""
-    process.wait()
-    server.close()
-
-
-def _wait(server: Server, process: subprocess.Popen[bytes] | None) -> None:
-    """Wait until the app window is closed (or, for a tab, until Ctrl+C), then stop the server."""
+def _running_here(owner: str) -> bool:
+    """Whether a "<computer>-<process id>" lock names a process still running on this computer (unsure = yes)."""
+    computer, _, number = owner.rpartition("-")
+    if computer != socket.gethostname() or not number.isdigit() or sys.platform == "win32":
+        return True
     try:
-        while not server.closed and (process is None or process.poll() is None):
-            _pause()
-    except KeyboardInterrupt:
-        LOG.info("stopped with Ctrl+C")
+        os.kill(int(number), 0)  # signal 0 only asks whether the process exists
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _watch(server: Server, process: subprocess.Popen[bytes] | None, reservation: _Reservation | None) -> None:
+    """Stop the view once every viewer page has closed, or when a window's browser ended without showing one."""
+    started = time.monotonic()
+    try:
+        while not server.closed:
+            if server.ever_viewed:
+                if server.unviewed_for() >= CLOSED_AFTER:
+                    break  # every page closed (and none came back): the window or tab was closed
+            elif process is not None and process.poll() is not None and time.monotonic() - started >= START_TIMEOUT:
+                LOG.warning("the app window's browser ended without showing the viewer; the server is stopped")
+                break
+            time.sleep(WAIT_STEP)
     finally:
-        if process is not None and process.poll() is None:
-            with contextlib.suppress(OSError):
-                process.terminate()
-        server.close()
+        _end(server, process, reservation)
+
+
+def _end(server: Server, process: subprocess.Popen[bytes] | None, reservation: _Reservation | None) -> None:
+    """End a view: the window's browser (its own profile, so nothing else), the server, and the profile hold."""
+    if process is not None and process.poll() is None:
+        with contextlib.suppress(OSError):
+            process.terminate()
+    server.close()
+    if reservation is not None:
+        reservation.release()
 
 
 def _pause() -> None:

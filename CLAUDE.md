@@ -24,6 +24,9 @@ Read this first, then `PLAN.md` (the design and every decision) and `TASKS.md` (
 
 ## Environment (Windows 11, Git Bash or PowerShell)
 
+- **Local paths** (`<research repo>`, the Banner prototype store, the base Anaconda, the data bundle) are in
+  `CLAUDE.local.md` on Anant's laptop, which is not in git. Read it first.
+
 - **Python:** the repo's own virtual environment `.venv` (Python 3.12). Always call `.venv/Scripts/python.exe`.
   - Install with `.venv/Scripts/python.exe -m pip install -e ".[dev]"`.
   - **Never install anything into the base Anaconda**, and never `pip install --user`.

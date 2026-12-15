@@ -2,6 +2,9 @@
 
 import http.client
 import socket
+import struct
+import sys
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -50,7 +53,8 @@ def test_a_store_and_the_viewer_are_served_together(store):
         status, headers, body = fetch(server.url, "/store/zarrscape.json?v=12345")
         assert status == 200 and headers["Content-Type"] == "application/json"
         assert body == (store.path / "zarrscape.json").read_bytes()
-        assert headers["Access-Control-Allow-Origin"] == "*" and headers["Cache-Control"] == "no-cache"
+        assert headers["Cache-Control"] == "no-cache"
+        assert "Access-Control-Allow-Origin" not in headers  # the viewer and the store share one address
 
 
 def test_byte_ranges_are_answered_like_cloud_storage(store):
@@ -79,6 +83,7 @@ def test_byte_ranges_are_answered_like_cloud_storage(store):
         assert status == 200 and headers["Content-Length"] == str(length) and body == b""
         status, headers, _ = fetch(server.url, path, method="OPTIONS")
         assert status == 204 and "Range" in headers["Access-Control-Allow-Headers"]
+        assert "Content-Length" not in headers  # a 204 has no body and says nothing of its length
 
 
 def test_only_the_stores_and_the_viewers_own_files_are_served(store, tmp_path):
@@ -122,14 +127,22 @@ def test_a_folder_that_isnt_a_store_is_refused(tmp_path):
         serve(tmp_path)
 
 
-def test_closing_stops_the_server(store):
+def test_closing_stops_the_server_and_every_open_connection(store):
     server = serve(store.path)
     assert "running" in repr(server)
+    kept_alive = http.client.HTTPConnection("127.0.0.1", int(server.url.rsplit(":", 1)[1]), timeout=5)
+    kept_alive.request("GET", "/store/zarrscape.json")
+    assert kept_alive.getresponse().read()
     server.close()
     server.close()  # a second time does nothing
     assert server.closed and "stopped" in repr(server)
     with pytest.raises(OSError):
         fetch(server.url, "/")
+    # a connection kept open from before gets no more answers
+    with pytest.raises((OSError, http.client.HTTPException)):
+        kept_alive.request("GET", "/store/zarrscape.json")
+        kept_alive.getresponse().read()
+    kept_alive.close()
 
 
 def test_big_files_are_sent_in_parts_and_many_requests_at_once_are_answered(store, monkeypatch):
@@ -162,3 +175,98 @@ def test_any_finder_can_be_served():
         assert server.store_url is None and server.view_url == server.url + "/"
         status, headers, body = fetch(server.url, "/hello.txt", {"Range": "bytes=6-"})
         assert status == 206 and body == b"world" and headers["Content-Type"] == "text/plain"
+
+
+def test_viewer_pages_are_counted_while_they_are_open(store):
+    with serve(store.path) as server:
+        assert server.viewers == 0 and not server.ever_viewed and server.unviewed_for() == 0
+        address = urllib.parse.urlsplit(server.url)
+        page = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+        page.request("GET", "/_zarrscape/presence")
+        response = page.getresponse()
+        assert response.status == 200 and response.getheader("Content-Type") == "text/event-stream"
+        assert response.fp.readline() == b": here\n"
+        assert server.viewers == 1 and server.ever_viewed
+        response.close()  # the page is closed (the response holds the connection too)
+        page.close()
+        deadline = time.monotonic() + 10
+        while server.viewers and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert server.viewers == 0 and server.unviewed_for() > 0
+
+
+def test_a_busy_port_is_refused_with_advice(store):
+    with serve(store.path) as first:
+        port = int(first.url.rsplit(":", 1)[1])
+        with pytest.raises(ValueError, match=f"port {port} can't be used"):
+            serve(store.path, port=port)
+        assert fetch(first.url, "/store/zarrscape.json")[0] == 200
+
+
+def test_only_requests_addressed_to_this_computer_are_answered(store):
+    with serve(store.path) as server:
+        port = server.url.rsplit(":", 1)[1]
+        assert fetch(server.url, "/", {"Host": f"localhost:{port}"})[0] == 200
+        assert fetch(server.url, "/", {"Host": f"evil.example:{port}"})[0] == 403  # e.g. DNS rebinding
+
+
+def test_odd_requests_get_answers_and_nothing_is_printed(store, capfd):
+    with serve(store.path) as server:
+        assert fetch(server.url, "/store/a%00b")[0] == 404
+        digits = "9" * 5000
+        status, _, body = fetch(server.url, "/store/zarrscape.json", {"Range": f"bytes={digits}-"})
+        assert status == 200 and body == (store.path / "zarrscape.json").read_bytes()  # ignored, as HTTP allows
+        # a page that leaves in the middle of a download
+        shard = biggest_file(store.path)
+        address = urllib.parse.urlsplit(server.url)
+        for _ in range(3):
+            with socket.create_connection((address.hostname, address.port)) as leaving:
+                leaving.sendall(
+                    f"GET /store/{shard.relative_to(store.path).as_posix()} HTTP/1.1\r\nHost: 127.0.0.1:{address.port}"
+                    "\r\n\r\n".encode()
+                )
+                leaving.recv(10)
+                leaving.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # reset
+        assert fetch(server.url, "/store/zarrscape.json")[0] == 200
+    captured = capfd.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+def test_a_file_that_shrinks_while_it_is_sent_ends_the_connection_at_once():
+    def shrinking(path):
+        if path != "shard":
+            return None
+        return server_module.Document(1000, "application/octet-stream", lambda start, stop: iter([b"x" * 400]))
+
+    with Server(shrinking) as server:
+        address = urllib.parse.urlsplit(server.url)
+        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=30)
+        connection.request("GET", "/shard")
+        started = time.monotonic()
+        with pytest.raises(http.client.IncompleteRead):
+            connection.getresponse().read()
+        assert time.monotonic() - started < 5  # not left waiting for bytes that never come
+        connection.close()
+
+
+def test_a_link_inside_the_store_that_points_out_of_it_is_refused(store, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("SECRET-OUTSIDE")
+    link = store.path / "link"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))  # a junction needs no special rights
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    with serve(store.path) as server:
+        status, _, body = fetch(server.url, "/store/link/secret.txt")
+        assert status == 404 and b"SECRET" not in body
+
+
+def test_only_http_store_addresses_are_read(store):
+    with serve("HTTPS://example.org/site.zarr") as server:
+        assert server.store_url == "HTTPS://example.org/site.zarr/"
+    with pytest.raises(ValueError, match="over http"):
+        serve("s3://bucket/site.zarr")

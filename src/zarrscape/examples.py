@@ -330,8 +330,9 @@ class GiantScene:
         )
         self.shapes = level_shapes(self.grid.shape)
         self.documents = self._documents()
-        # the same server as for any store (zarrscape.server): ranges, CORS, HTTP/1.1; only what it holds differs
-        self._server = Server(self.find, port, store_url="")
+        # the same server as for any store (zarrscape.server): ranges, HTTP/1.1; only what it holds differs, and it
+        # allows pages from other addresses (CORS), since the viewer under test is served from another port
+        self._server = Server(self.find, port, store_url="", cors=True)
 
     @property
     def url(self) -> str:

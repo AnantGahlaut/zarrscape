@@ -1,10 +1,14 @@
-"""zs.view (WP6): an app window with its own profile, a tab, or a notebook frame."""
+"""zs.view (WP6): an app window with its own profile, a tab, or a notebook frame; it ends when its pages close."""
 
+import http.client
+import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 import types
+import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -23,89 +27,159 @@ def store(tmp_path):
     return Store.create(tmp_path / "site.zarr", base=(np.full((100, 90), 2000.0), grid))
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def cache(tmp_path, monkeypatch):
+    """Profiles go to a test folder; a closed view is noticed quickly."""
     folder = tmp_path / "cache"
     monkeypatch.setenv("ZARRSCAPE_CACHE", str(folder))
+    monkeypatch.setattr(view_module, "CLOSED_AFTER", 0.3)
+    monkeypatch.setattr(view_module, "START_TIMEOUT", 0.3)
+    monkeypatch.setattr(view_module, "WAIT_STEP", 0.02)
     return folder
 
 
-class FakeWindow:
-    """Stands in for the browser process: it 'closes' when the test says so."""
+class FakeBrowser:
+    """Stands in for the app window's browser process: running until terminated (or ended from the start)."""
 
-    def __init__(self, command, **options):
+    def __init__(self, command, ended=False):
         self.command = command
-        self.closed = threading.Event()
+        self.ended = ended
         self.terminated = False
 
-    def wait(self):
-        self.closed.wait()
-        return 0
-
     def poll(self):
-        return 0 if self.closed.is_set() else None
+        return 0 if self.ended else None
 
     def terminate(self):
         self.terminated = True
-        self.closed.set()
+        self.ended = True
+
+    @property
+    def url(self):
+        return next(part for part in self.command if part.startswith("--app=")).removeprefix("--app=")
 
 
 @pytest.fixture
 def windows(monkeypatch):
     """Record every app window opened, and pretend Chrome is installed."""
     opened = []
+    ends_at_once = []
 
     def popen(command, **options):
-        opened.append(FakeWindow(command, **options))
+        opened.append(FakeBrowser(command, ended=bool(ends_at_once)))
         return opened[-1]
 
     monkeypatch.setattr(view_module.subprocess, "Popen", popen)
     monkeypatch.setattr(view_module, "find_app_browser", lambda: Path("chrome"))
-    return opened
+    return opened, ends_at_once
 
 
 @pytest.fixture
 def tabs(monkeypatch):
     opened = []
-    monkeypatch.setattr(view_module.webbrowser, "open", opened.append)
+
+    def open_tab(url):
+        opened.append(url)
+        return True
+
+    monkeypatch.setattr(view_module.webbrowser, "open", open_tab)
     return opened
 
 
+class Page:
+    """A viewer page: it keeps the presence connection open until it is closed, as the real page does."""
+
+    def __init__(self, url):
+        address = urllib.parse.urlsplit(url)
+        self.connection = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+        self.connection.request("GET", "/_zarrscape/presence")
+        self.response = self.connection.getresponse()
+        self.response.fp.readline()
+
+    def close(self):
+        self.response.close()
+        self.connection.close()
+
+
 def wait_until(condition, seconds=5.0):
-    end = time.perf_counter() + seconds
-    while not condition() and time.perf_counter() < end:
+    end = time.monotonic() + seconds
+    while not condition() and time.monotonic() < end:
         time.sleep(0.02)
     return condition()
 
 
-def test_an_app_window_has_its_own_profile_and_closing_it_stops_the_server(store, cache, windows, tabs):
+def test_an_app_window_has_its_own_profile_and_closing_it_ends_the_view(store, cache, windows, tabs):
+    opened, _ = windows
     server = view(store.path, block=False)
     assert not server.closed and not tabs
-    command = windows[0].command
+    command = opened[0].command
     assert command[0] == "chrome" and f"--app={server.view_url}" in command
     assert f"--user-data-dir={cache / 'app-window'}" in command
-    windows[0].closed.set()  # the user closes the window
+    page = Page(server.view_url)
+    assert wait_until(lambda: server.viewers == 1)
+    page.close()  # the user closes the window
+    assert wait_until(lambda: server.closed)
+    # its browser is ended too (on macOS it would keep running without windows), and the profile is free again
+    assert opened[0].terminated
+    assert view_module._reserve_profile().folder == cache / "app-window"
+
+
+def test_a_reload_doesnt_end_the_view(store, windows, monkeypatch):
+    monkeypatch.setattr(view_module, "CLOSED_AFTER", 1.0)
+    server = view(store.path, block=False)
+    first = Page(server.view_url)
+    first.close()
+    second = Page(server.view_url)  # the page reloads at once
+    time.sleep(1.5)
+    assert not server.closed
+    second.close()
     assert wait_until(lambda: server.closed)
 
 
-def test_a_script_waits_for_the_window_to_close(store, cache, windows):
-    threading.Timer(0.3, lambda: windows[0].closed.set()).start()
-    server = view(store.path, block=True)
-    assert server.closed and not windows[0].terminated
+def test_a_script_waits_until_the_window_is_closed(store, windows):
+    opened, _ = windows
+    shown = []
+    script = threading.Thread(target=lambda: shown.append(view(store.path, block=True)))
+    script.start()
+    assert wait_until(lambda: bool(opened))
+    page = Page(opened[0].url)
+    time.sleep(0.5)
+    assert script.is_alive()  # still waiting while the window is open
+    page.close()
+    script.join(timeout=5)
+    assert not script.is_alive() and shown[0].closed
 
 
-def test_ctrl_c_stops_a_tab_and_closes_an_app_window(store, cache, windows, tabs, monkeypatch):
+def test_a_browser_that_hands_its_window_on_or_never_shows_it(store, windows, caplog):
+    _, ends_at_once = windows
+    ends_at_once.append(True)  # the process ends at once, as when another browser takes the window
+    server = view(store.path, block=False)
+    page = Page(server.view_url)  # but the page appears
+    time.sleep(0.6)
+    assert not server.closed
+    page.close()
+    assert wait_until(lambda: server.closed)
+    server = view(store.path, block=False)  # ends at once and no page ever appears
+    assert wait_until(lambda: server.closed)
+    assert "ended without showing the viewer" in caplog.text
+
+
+def test_ctrl_c_ends_the_view_and_the_script(store, windows, tabs, monkeypatch):
+    opened, _ = windows
+
     def ctrl_c():
         raise KeyboardInterrupt
 
     monkeypatch.setattr(view_module, "_pause", ctrl_c)
-    server = view(store.path, window="tab", block=True)
-    assert server.closed and tabs == [server.view_url]
-    server = view(store.path, block=True)
-    assert server.closed and windows[0].terminated
+    with pytest.raises(KeyboardInterrupt):
+        view(store.path, window="tab", block=True)
+    with pytest.raises(OSError):
+        Page(tabs[0])  # the server is gone
+    with pytest.raises(KeyboardInterrupt):
+        view(store.path, block=True)
+    assert opened[0].terminated
 
 
-def test_a_tab_opens_when_asked_or_when_no_app_browser_is_installed(store, cache, tabs, monkeypatch):
+def test_a_tab_opens_when_asked_when_no_app_browser_is_installed_or_when_it_cant_start(store, cache, tabs, monkeypatch):
     server = view(store.path, window="tab", block=False)
     assert tabs == [server.view_url]
     server.close()
@@ -113,11 +187,30 @@ def test_a_tab_opens_when_asked_or_when_no_app_browser_is_installed(store, cache
     server = view(store.path, block=False)
     assert tabs[-1] == server.view_url
     server.close()
+
+    def broken(command, **options):
+        raise OSError("not a program")
+
+    monkeypatch.setattr(view_module, "find_app_browser", lambda: Path("broken.exe"))
+    monkeypatch.setattr(view_module.subprocess, "Popen", broken)
+    with pytest.warns(UserWarning, match="couldn't start broken.exe .* opening a browser tab instead"):
+        server = view(store.path, block=False)
+    assert tabs[-1] == server.view_url
+    assert view_module._reserve_profile().folder == cache / "app-window"  # the profile was let go
+    server.close()
     with pytest.raises(ValueError, match="window must be 'app' or 'tab'"):
         view(store.path, window="fullscreen")
 
 
-def test_a_remote_store_is_shown_from_its_own_address(cache, tabs):
+def test_without_any_browser_the_address_is_given(store, monkeypatch):
+    monkeypatch.setattr(view_module.webbrowser, "open", lambda url: False)
+    with pytest.warns(UserWarning, match="couldn't open a browser: open http://127.0.0.1:\\d+/\\?store=") as warned:
+        server = view(store.path, window="tab", block=False)
+    assert server.view_url in str(warned[0].message)
+    server.close()
+
+
+def test_a_remote_store_is_shown_from_its_own_address(tabs):
     server = view("https://example.org/site.zarr", window="tab", block=False)
     assert tabs == [server.view_url] and server.view_url.endswith("?store=https://example.org/site.zarr/")
     server.close()
@@ -157,20 +250,18 @@ def test_the_app_browser_is_found_in_the_usual_places_best_first(system, tmp_pat
     monkeypatch.setattr(sys, "platform", system)
     if system == "win32":
         program_files, local = tmp_path / "Program Files", tmp_path / "Local"
-        for name, folder in (
-            ("PROGRAMFILES", program_files),
-            ("PROGRAMFILES(X86)", tmp_path / "x86"),
-            ("LOCALAPPDATA", local),
-        ):
+        roots = {"PROGRAMW6432": program_files, "PROGRAMFILES": tmp_path / "x86", "LOCALAPPDATA": local}
+        monkeypatch.delenv("PROGRAMFILES(X86)", raising=False)
+        for name, folder in roots.items():
             monkeypatch.setenv(name, str(folder))
-        edge = program_files / "Microsoft/Edge/Application/msedge.exe"
+        edge = program_files / "Microsoft/Edge/Application/msedge.exe"  # found through ProgramW6432 (32-bit Python)
         chrome = local / "Google/Chrome/Application/chrome.exe"
     elif system == "darwin":
         monkeypatch.setattr(view_module, "MAC_APPLICATION_FOLDERS", (tmp_path / "Applications",))
         edge = tmp_path / "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
         chrome = tmp_path / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     else:
-        installed = {}
+        installed = {"chromium": "/snap/bin/chromium"}  # a snap can't use the profile: never picked
         monkeypatch.setattr(view_module.shutil, "which", installed.get)
         edge, chrome = tmp_path / "bin/microsoft-edge", tmp_path / "bin/google-chrome"
     assert find_app_browser() is None
@@ -182,24 +273,36 @@ def test_the_app_browser_is_found_in_the_usual_places_best_first(system, tmp_pat
         assert find_app_browser() == browser  # Edge alone, then Chrome first once both are there
 
 
-def test_a_second_window_gets_a_second_profile_while_the_first_is_open(cache, monkeypatch):
+def test_each_window_reserves_its_own_profile(cache):
+    first = view_module._reserve_profile()
+    second = view_module._reserve_profile()  # at once, before any browser has started
+    assert (first.folder, second.folder) == (cache / "app-window", cache / "app-window-2")
+    first.release()
+    third = view_module._reserve_profile()
+    assert third.folder == cache / "app-window"
+    second.release()
+    third.release()
+
+
+def test_a_profile_a_browser_has_open_is_skipped_and_a_stale_lock_is_cleared(cache):
     first = cache / "app-window"
     first.mkdir(parents=True)
-    lock = first / "lockfile"
-    lock.write_text("")
     if sys.platform == "win32":
-        # a running browser holds its lockfile open, so it can't be removed; a stale one can
-        assert view_module._free_profile() == first and not lock.exists()
+        lock = first / "lockfile"
         lock.write_text("")
-        with lock.open("rb"):
-            assert view_module._free_profile() == cache / "app-window-2"
+        with lock.open("rb"):  # a running browser holds its lockfile open
+            assert view_module._browser_has_it(first)
+            assert view_module._reserve_profile().folder == cache / "app-window-2"
+        # a lockfile left by a browser that ended is cleared
+        assert not view_module._browser_has_it(first) and not lock.exists()
     else:
-        assert view_module._free_profile() == cache / "app-window-2"
-        lock.unlink()
-        (first / "SingletonLock").symlink_to("somewhere-1234")  # a dangling link, as Chrome makes
-        assert view_module._free_profile() == cache / "app-window-2"
-        (first / "SingletonLock").unlink()
-        assert view_module._free_profile() == first
+        singleton = first / "SingletonLock"
+        singleton.symlink_to(f"{socket.gethostname()}-{os.getpid()}")  # a browser that is running here
+        assert view_module._browser_has_it(first)
+        singleton.unlink()
+        finished = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True)
+        singleton.symlink_to(f"{socket.gethostname()}-{int(finished.stdout)}")  # a browser that has ended
+        assert not view_module._browser_has_it(first) and not os.path.lexists(singleton)
 
 
 def test_the_viewer_page_reads_the_store_in_a_real_browser(store, tmp_path):
@@ -207,22 +310,33 @@ def test_the_viewer_page_reads_the_store_in_a_real_browser(store, tmp_path):
     if browser is None:
         pytest.skip("no Chrome, Edge, Chromium or Brave on this machine")
     store.add_layer("snow", np.full((100, 90), 1.5), date="2021-03-15")
-    with serve(store) as server:
-        finished = subprocess.run(
-            [
-                str(browser),
-                "--headless=new",
-                "--disable-gpu",
-                f"--user-data-dir={tmp_path / 'profile'}",
-                "--virtual-time-budget=10000",  # let the page's fetches finish before the page is read
-                "--dump-dom",
-                server.view_url,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console window on Windows
-        )
-    page = finished.stdout
+    server = serve(store)
+    asked = []
+    find = server._http.find
+    server._http.find = lambda path: asked.append(path) or find(path)  # note what the page asks for
+    chrome = subprocess.Popen(
+        [
+            str(browser),
+            "--headless=new",
+            "--disable-gpu",
+            f"--user-data-dir={tmp_path / 'profile'}",
+            "--virtual-time-budget=10000",  # print the page once it has nothing more to load
+            "--dump-dom",
+            server.view_url,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console window on Windows
+    )
+    try:
+        # the page opens its presence connection and reads the store's description
+        assert wait_until(lambda: server.ever_viewed and "store/zarrscape.json" in asked, seconds=60)
+        time.sleep(1.0)  # time to show the layers
+        server.close()  # its presence connection ends, so the page has nothing more to load and is printed
+        page, _ = chrome.communicate(timeout=60)
+    finally:
+        chrome.kill()
+        server.close()
     assert 'data-ready="true"' in page, page[-2000:]
     assert ">snow@2021-03-15<" in page and ">base<" in page

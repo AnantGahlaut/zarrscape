@@ -362,21 +362,32 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
   plus the packaged viewer. A local store (folder or `Store`) is served at `/store/`, the viewer at `/`; for a
   store's URL only the viewer is served and it reads the store directly. It supports:
   - range requests (206, `Content-Range`, `Accept-Ranges`, 416), HEAD, OPTIONS;
-  - correct content types, CORS and `Cache-Control: no-cache`;
-  - quiet logs, and port None / 0 → a free port;
-  - only the store's and the viewer's own files (`..`, absolute paths and drives are refused with 404).
+  - correct content types and `Cache-Control: no-cache`; no CORS for a local store (the viewer and the store share
+    one address; QUESTIONS Q8), CORS for the giant test scene (`Server(..., cors=True)`);
+  - quiet (no line per request, no tracebacks for pages that leave mid-download), and port None / 0 → a free port;
+    a busy port is a `ValueError` with advice;
+  - only requests addressed to 127.0.0.1 / localhost (a `Host` check), and only the store's and the viewer's own
+    files (`..`, absolute paths, drives and links out of the store are refused with 404);
+  - `close()` ends open connections too; a file that shrinks while it is sent ends its connection at once;
+  - presence: each viewer page keeps `/_zarrscape/presence` open (server-sent events); `.viewers`, `.ever_viewed`
+    and `.unviewed_for()` tell whether pages are open.
 - `Server`: `.url`, `.store_url`, `.view_url` (`<url>/?store=<store_url>`), `.close()`, `.closed`, a `with` block.
   The giant test scene uses the same request handling (`Server(find)`), with its files made on request.
 - `zs.view(store_or_path_or_url, *, window="app", inline=False, port=None, block=None)` (module `viewing.py`:
   a module named `view` would be hidden by the function `zs.view`):
-  - `"app"` opens Chrome, then Edge, then Chromium or Brave with `--app=<url>`, looking in standard install paths on
-    Windows, macOS and Linux, with its own profile in the cache folder (`app-window`, or `app-window-2`, ... while
-    another window has it open), so closing the window stops the server;
-  - otherwise it falls back to `webbrowser.open` (a tab); `window="tab"` forces a tab;
+  - `"app"` opens Chrome, then Edge, then Chromium or Brave (not snap packages) with `--app=<url>`, looking in
+    standard install paths on Windows, macOS and Linux, with its own profile in the cache folder, reserved before
+    the browser starts (`app-window`, or `app-window-2`, ... while another window has it);
+  - otherwise (or if the browser can't start) it falls back to `webbrowser.open` (a tab); `window="tab"` forces a
+    tab; if no browser opens, a warning gives the address;
+  - the view ends once every viewer page has been closed for 5 s (a reload reconnects sooner): the window's browser
+    is ended (on macOS it would keep running without windows) and the server stops; a browser that ended without
+    ever showing a page stops it after 30 s;
   - `inline=True` returns an IPython IFrame (its `.server` is the server);
-  - `block=None` means block in scripts (until the window closes, or Ctrl+C) and return at once in interactive
-    sessions or Jupyter.
-- The viewer folder holds a placeholder page until WP7: it reads `zarrscape.json` and lists the layers.
+  - `block=None` means block in scripts (until the view ends; Ctrl+C ends it and the script) and return at once in
+    interactive sessions or Jupyter.
+- The viewer folder holds a placeholder page until WP7: it opens the presence connection, reads `zarrscape.json`
+  and lists the layers.
 - **Done when:**
   - tests cover range requests (first bytes, a middle range, the suffix "last N bytes", 416 when out of range);
   - the server serves the viewer files from the installed package (CI installs the wheel and fetches the page);
@@ -386,6 +397,8 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 ### WP7. Viewer engine (`src/zarrscape/viewer/`, the heart of v0)
 Reference for camera, touch, shaders, mesh building and the time-budgeted mesh work:
 `<research repo>/results/snow_depth_agu2026_site/index.html`. Reuse its ideas, but the engine is new.
+- **Presence:** when served from 127.0.0.1 or localhost, the page opens `new EventSource("/_zarrscape/presence")`
+  (WP6), so closing it ends the local view.
 - **Reads** zarrscape.json; tiles through the sharded reader:
   - fetch each shard's index once with a suffix range request, keep it in an LRU cache;
   - then range-request the tile bytes, decode with `DecompressionStream("gzip")`, and turn them into int16;
