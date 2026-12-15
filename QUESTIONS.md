@@ -95,4 +95,4 @@ requests addressed to 127.0.0.1 or localhost (blocking DNS rebinding).
 Options: A: no CORS for local stores, CORS only for the giant scene (built) · B: CORS everywhere, as first planned.
 Recommendation: A.
 Blocking: nothing.
-**Answer:**
+**Answer (2026-12-15):** A, no CORS for local stores (Anant).

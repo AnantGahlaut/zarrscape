@@ -322,6 +322,7 @@ This replaces the mixed way of working agreed earlier the same day.
 | D31 | Default gzip level | 1 (was 6): on real tiles it compresses about 5 x faster for 1-3 % bigger files (int16 ratio 1.42 vs 1.43); any level 1-9 can still be chosen per store. Found while making medium builds 3 x faster (WP5b) (Anant, 2026-12-14) |
 | D32 | Reading a layer once | a layer whose scanned values fit in memory (2 GB, and at most an eighth of the machine's) keeps the scan's blocks for level 0, so its file is read once (two 100 MB files: about 3.9 x faster than before WP5b instead of 3.2 x); a bigger layer is read again piece by piece, so memory stays bounded whatever the size (D22) (Anant, 2026-12-14) |
 | D33 | What `zs.serve()` returns | a `Server` object (`.url`, `.view_url`, `.close()`, a `with` block), not a bare URL, so the server can be stopped (Anant, 2026-12-14) |
+| D34 | How the viewer looks | minimal: the terrain with its layer on a black background (or a drawn galaxy), a small colour bar, a line of text (layer, date, resolution: one cell size, or colour and terrain when they differ), tap for the exact value; no panels or buttons. Everything is chosen in code (`zs.view` / `zs.publish` options, also in the page's address): layers (up to 4 linked maps), shading (soft default, strong, flat, sun with direction, height and strength), background, layer list (on by default only with 2+ drapeable layers), legend, text, exaggeration, resolution. Hidden keys: M, R, F, + / - (Anant, 2026-12-15) |
 
 **Still to decide (before Dec 27):**
 

@@ -197,7 +197,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | 6 | server.py + viewing.py: local server with ranges, app window / tab / Jupyter | 3 | ✅ 2026-12-15 |
 | 7 | viewer engine: per-tile detail, tile cache, precision, sharded reader | 5, 6 | ⬜ |
 | **M2** | **check-in: `zs.view()` opens a window; the 1,000 km / 1 cm scene zooms smoothly** | 6, 7 | |
-| 8 | viewer interface: menu from kinds, legends, categorical, dates, split view, forced resolution, exaggeration | 7 | ⬜ |
+| 8 | viewer interface, minimal and set up in code (D34): options, linked maps, colour bar, text, tap for value, layer list | 7 | ⬜ |
 | 9 | Banner rebuilt with the package (regression against the AGU demo) | 4, 8 | ⬜ |
 | **M3** | **check-in (Dec 23): Banner looks like the AGU demo; land cover works** | 8, 9 | |
 | 10 | publish.py + offline copy + cli.py | 8 | ⬜ |
@@ -420,13 +420,16 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
   - near and far planes follow the camera height (or a logarithmic depth), so cm detail and a 1,000 km horizon
     both work.
 - **Smoothness:** at most ~8 ms of mesh building per frame (the AGU fix), fewer pixels while moving, and an fps
-  counter.
-- **Forced resolution:**
-  - estimate the tiles needed for the current view at the forced cell size and show it ("needs 39,000 tiles ≈
-    5 GB");
-  - draw the nearest N (the cache size) at that size and the rest coarser;
-  - a setting raises N.
-- Touch (one finger turns, two fingers move / pinch / twist), mouse, keyboard; the starting view centred on the data.
+  counter shown only when asked for in code (`stats=True`).
+- **Looks (PLAN D34):** shading "soft" (default: bright, slight shadows), "strong", "flat" and "sun" (direction,
+  height and strength set in code); background black or a drawn galaxy (stars and a faint Milky Way band, fixed in
+  the sky); terrain drawn from the ground layer, the chosen layer's colours draped on it.
+- **Forced resolution** (set in code, `resolution=`):
+  - Python estimates the tiles needed for the whole store at that cell size and warns when it is a lot
+    ("needs 39,000 tiles ≈ 5 GB");
+  - the engine draws the nearest N tiles (the cache size) at that size and the rest coarser;
+  - an option raises N.
+- Touch (one finger turns, two fingers move / pinch / twist) and mouse; the starting view centred on the data.
 - **Done when** a headless check (`tests/viewer/check_engine.js`, Chrome) against `giant_scene_server` passes:
   - from the whole 1,000 km view, zoom smoothly (scripted camera path) to 1 cm cells: at the end the drawn level
     is the finest;
@@ -437,39 +440,50 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
     don't jitter between frames.
   - The same check on the synthetic store also passes.
 
-### WP8. Viewer interface
-- The menu is built from zarrscape.json:
-  - layers grouped by kind;
-  - a date picker for `key@date` groups;
-  - the ground choice;
-  - per-layer recipe text ("bilinear from 30 m, mean pyramid").
-- Legends: colour ramps per kind (continuous, diverging centred on 0, cyclic phase, greys, greens), and a class
-  legend with names for categorical layers.
-- One map or two linked maps (one camera; left | right in landscape, top / bottom in portrait), each with its own
-  legend and info box (bottom-right).
-- Resolution: auto, or forced (WP7) per the menu; the info box shows "colour X m · terrain Y m · auto|forced".
-- Exaggeration slider; the default comes from the relief (flat sites get more).
-- **Value readout:** tap or click a cell to show its exact value (from the precise copy: two range requests),
-  units, the cell's coordinates and the layer; it falls back to the display value when there is no precise copy.
-- Full-screen button; portrait / landscape layouts; touch-sized buttons.
-- **Band layers:** the menu lists the layer's `views`, and any band can be shown on its own.
-  - RGB view: each band stretched over its `range` (p2-p98 by default), with a slider per band to adjust it.
-  - Normalised difference view: (a - b) / (a + b) computed in the shader from the two bands' values, clipped to
-    -1..1, no data where a band is missing or a + b <= 0; greys by default.
-  - The value readout shows every band's value at the tapped cell, and the view's computed value.
-  - The synthetic store gets a small band layer (a made-up 4-band image: red, green, blue, nir from its terrain,
-    snow and land cover, so snow looks white in true colour), so the checks below have one to test.
+### WP8. Viewer interface: minimal, set up in code (PLAN D34)
+The screen holds only the picture: the terrain with its layer on a black background (or a drawn galaxy), a small
+colour bar, a line of text, and (when there is a choice) a small layer list. No panels, buttons or sliders.
+Everything else is chosen in code and passed to the page in its address, so a copied link reopens the same view.
+- **Options** (`zs.view(store, **options)`; `zs.publish()` takes the same in WP10):
+  - `layers`: a layer key, or a list of up to 4 → linked maps with one shared camera (1: the whole screen; 2: left |
+    right in landscape, top / bottom in portrait; 3-4: a 2 x 2 grid). `"name@YYYY-MM-DD"` picks a date (default:
+    the latest); `"name:view"` picks a band layer's view (default: its first view, else its first band). Default:
+    the first layer after the ground (the ground's own colours if there is none).
+  - `shading`: "soft" (default: bright, slight shadows), "strong" (hillshade with deeper shadows), "flat" (the
+    layer's colours exactly), "sun" (light from `sun=(direction°, height°)` with strength `light=0-1`).
+  - `background`: "black" (default) or "galaxy" (stars and a faint Milky Way band drawn by the viewer, fixed in the
+    sky as the camera turns; no image files).
+  - `menu`: None (default: on when 2+ layers can be draped, not counting the ground), True or False.
+  - `legend` (default True), `info` (default True), `exaggeration` ("auto" from the relief, or a number),
+    `resolution` ("auto", or a forced cell size, WP7).
+  - Python checks every option against the store before opening (an unknown layer, date or view is a `ValueError`
+    naming the choices).
+- **Layer list** (top-right, compact): one entry per layer, per date and per band view; picking one drapes it on
+  the map last touched.
+- **Colour bar** (bottom-left of each map): the colour ramp with its low and high values and units; for categorical
+  layers the class names with their colours; -1 to 1 for a normalised difference; band names for an RGB view.
+- **Text** (bottom-right of each map): "Label · date · 3 m" when colour and terrain have the same cell size,
+  "Label · date · colour 30 m · terrain 3 m" when they differ, "(forced)" with a forced resolution.
+- **Tap or click a cell:** a small label with its exact value (the precise copy: two range requests; the display
+  value when there is none), units and longitude / latitude, fading after a few seconds. A band layer shows every
+  band's value and the view's computed value.
+- **Hidden keys:** M (layer list on / off), R (reset the view), F (full screen), + / - (height exaggeration).
+- **Band layers:** an RGB view stretches each band over its `range` (p2-p98 by default); a normalised difference
+  (a - b) / (a + b) is computed in the shader, clipped to -1..1, with no value where a band is missing or a + b <= 0.
+  The synthetic store gets a small band layer (a made-up 4-band image: red, green, blue, nir from its terrain, snow
+  and land cover, so snow looks white in true colour), so the checks below have one to test.
 - **Done when** a headless check (`tests/viewer/check_interface.js`) on the synthetic store covers:
-  - every layer and date draws;
-  - the categorical legend shows 5 classes;
-  - the split view is linked (dragging one side turns the shared camera);
-  - forced resolution changes the drawn cell size;
-  - the slider changes the heights;
+  - every layer, date and band view draws when chosen in the address, and an unknown one is refused in Python;
+  - 2 and 4 linked maps share one camera (dragging one turns all);
+  - the colour bar shows the layer's values and units, and the 5 land-cover classes by name;
+  - the text shows one cell size when colour and terrain match, both when they differ;
+  - the layer list is off with one drapeable layer and on with more; M toggles it; picking an entry drapes it;
+  - the shading styles differ ("flat" shows the colours exactly; moving the sun moves the shaded side), and the
+    galaxy draws stars where black draws none;
   - tapping a cell shows its exact float64 value (it matches the source to all digits);
-  - the synthetic band layer draws in true colour and as a normalised difference, and tapping a cell shows the
-    same (a - b) / (a + b) as Python computes from `store.read(key, band=...)`;
-  - portrait and landscape layouts;
-  - no console errors.
+  - the band layer draws in true colour and as a normalised difference, and tapping a cell shows the same
+    (a - b) / (a + b) as Python computes from `store.read(key, band=...)`;
+  - portrait and landscape layouts; no console errors.
 
 ### WP9. Banner rebuilt with the package
 - `examples/banner_from_agu.py` (not part of the package; it reads Anant's local data, read-only) rebuilds the AGU
