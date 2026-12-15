@@ -1,6 +1,7 @@
 // The viewer page: read the options from the address, open the store, draw, and let the camera move.
 // Options (all optional except store): store, layer, shading (soft, strong, flat, sun), sun ("direction,height" in
-// degrees), light (0 to 1), exaggeration (a number), stats (1 shows frame times).
+// degrees), light (0 to 1), exaggeration (a number), resolution (a forced cell size, metres), stats (1 shows
+// frame times).
 
 import { Engine } from "./engine.js";
 import { attachControls } from "./input.js";
@@ -48,6 +49,7 @@ function readOptions(query) {
     sun: sun ? sun.split(",").map(Number) : undefined,
     light: number("light"),
     exaggeration: number("exaggeration") ?? "auto",
+    resolution: number("resolution"),
     stats: query.get("stats") === "1",
   };
 }

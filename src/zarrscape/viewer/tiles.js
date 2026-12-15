@@ -113,10 +113,21 @@ export function makePatch(depth, row, col) {
  * @param {number} options.heightPixels the view's height in pixels
  * @param {[number, number]} options.heightRange the lowest and highest world y the terrain can reach
  * @param {number} [options.pixelsPerCell] split while a cell looks bigger than this many pixels
+ * @param {number|null} [options.forcedCell] split every patch down to this cell size instead (metres; the nearest
+ *   first, as far as `maxPatches` allows)
  * @param {number} [options.maxPatches]
  * @returns {Array<object>} the patches (each with `error`: its cells' size on screen, pixels)
  */
-export function selectPatches({ patches, camera, aspect, heightPixels, heightRange, pixelsPerCell = 1.0, maxPatches = 300 }) {
+export function selectPatches({
+  patches,
+  camera,
+  aspect,
+  heightPixels,
+  heightRange,
+  pixelsPerCell = 1.0,
+  forcedCell = null,
+  maxPatches = 300,
+}) {
   const eye = camera.eye();
   const planes = camera.frustumPlanes(aspect);
   const focalPixels = heightPixels / (2 * Math.tan(FIELD_OF_VIEW / 2));
@@ -136,14 +147,20 @@ export function selectPatches({ patches, camera, aspect, heightPixels, heightRan
   if (root === null) {
     return [];
   }
-  const heap = new MaxHeap((patch) => (patch.depth < patches.minDepth ? Infinity : patch.error));
+  // the blurriest patch is split first; with a forced cell size, the nearest (it gets the forced cells first)
+  const priority = (patch) => {
+    if (patch.depth < patches.minDepth) return Infinity;
+    return forcedCell === null ? patch.error : 1 / (patch.distance + 1e-9);
+  };
+  const heap = new MaxHeap(priority);
   heap.push(root);
   const chosen = [];
   let count = 1;
   while (heap.size > 0) {
     const patch = heap.pop();
     const mustSplit = patch.depth < patches.minDepth;
-    const wantsSplit = patch.error > pixelsPerCell && patch.depth < patches.maxDepth;
+    const tooCoarse = forcedCell === null ? patch.error > pixelsPerCell : patches.cell(patch.depth) > forcedCell * (1 + 1e-9);
+    const wantsSplit = tooCoarse && patch.depth < patches.maxDepth;
     if (mustSplit || wantsSplit) {
       const children = patches.children(patch).map(measure).filter((child) => child !== null);
       if (mustSplit || count - 1 + children.length <= maxPatches) {

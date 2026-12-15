@@ -35,9 +35,13 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
   const chrome = CHROME_PLACES.find((place) => place && existsSync(place));
   if (!chrome) throw new Error("no Chrome found (set CHROME_PATH)");
   const profile = mkdtempSync(join(tmpdir(), "zarrscape-check-"));
+  // on a CI machine running Linux, Chrome's sandbox can't start (newer Ubuntu blocks it); a throwaway machine
+  // doesn't need it
+  const sandbox = process.env.CI && process.platform === "linux" ? ["--no-sandbox"] : [];
   const process_ = spawn(
     chrome,
     [
+      ...sandbox,
       "--headless=new",
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,
@@ -48,8 +52,12 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
       "--no-default-browser-check",
       "about:blank",
     ],
-    { stdio: "ignore", windowsHide: true },
+    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
   );
+  let chromeSaid = "";
+  process_.stderr.on("data", (chunk) => {
+    chromeSaid = (chromeSaid + chunk.toString()).slice(-3000);
+  });
   // Chrome writes the port it chose into the profile
   let port = null;
   for (let attempt = 0; attempt < 200 && port === null; attempt++) {
@@ -60,7 +68,8 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
       port = null;
     }
   }
-  if (!port) throw new Error("Chrome didn't start its DevTools port");
+  if (!port) throw new Error(`Chrome didn't start its DevTools port; it said:
+${chromeSaid}`);
   const stop = () => {
     process_.kill();
     setTimeout(() => rmSync(profile, { recursive: true, force: true, maxRetries: 5 }), 500);

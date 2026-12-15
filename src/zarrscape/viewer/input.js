@@ -27,7 +27,7 @@ export function attachControls(canvas, engine) {
     return camera.pointOnPlane(camera.ray(vx, vy, aspect()), camera.target[1]);
   };
   const changed = () => {
-    engine.dirty = true;
+    engine.moved();
   };
 
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());

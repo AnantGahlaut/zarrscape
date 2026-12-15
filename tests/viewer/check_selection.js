@@ -39,6 +39,19 @@ const whole = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels:
 expect(whole.length > 0 && whole.length <= 300, `the whole scene: ${whole.length} patches`);
 expect(Math.max(...whole.map((patch) => patch.depth)) <= 6, "the whole scene is drawn coarse");
 
+// a forced resolution: a 20 km view at 1 m cells is far too many tiles, so the nearest get them, within budget
+const siteCamera = new Camera();
+siteCamera.target = [500_000, 0, 500_000];
+siteCamera.distance = 20_000;
+siteCamera.pitch = 0.6;
+const forced = selectPatches({ patches: giant, camera: siteCamera, aspect: 1.5, heightPixels: 800, heightRange: [-500, 500], forcedCell: 1.0, maxPatches: 200 });
+const forcedDepth = 13; // the first depth whose cells are 1 m or finer (0.64 m)
+const nearest = forced.reduce((best, patch) => (patch.distance < best.distance ? patch : best));
+expect(forced.length <= 200, `forced: the budget holds (${forced.length} patches)`);
+expect(nearest.depth === forcedDepth, `forced: the nearest patch is drawn at the forced cell size (depth ${nearest.depth})`);
+expect(Math.min(...forced.map((patch) => patch.depth)) < forcedDepth, "forced: patches further away stay coarser");
+expect(Math.max(...forced.map((patch) => patch.depth)) === forcedDepth, "forced: no patch goes finer than asked");
+
 // right above a point at the far corner, 1 m away, looking down
 camera.target = [999_999.5, 0, 999_999.5];
 camera.distance = 1;

@@ -12,6 +12,8 @@ const REQUESTS_AT_ONCE = 8;
 const FORGET_AFTER_FRAMES = 30; // a tile not wanted for this many frames is cancelled
 const KEPT_GROUND_TILES = 384; // ground tiles also kept on the CPU (heights under the camera), the least used go first
 const SKIRT_SHARE = 0.03; // skirts hang this share of a patch's edge below it
+const MOVING_PIXEL_RATIO = 1.25; // while the camera moves, draw at most this many pixels per CSS pixel
+const SHARPEN_AFTER_MS = 250; // and draw sharp again this long after it stops
 
 /** Everything needed to show one store. */
 export class Engine {
@@ -39,6 +41,8 @@ export class Engine {
     this.groundTiles = new Map(); // tile key -> codes (CPU copies of ground tiles)
     this.frame = 0;
     this.dirty = true;
+    this.lastMoved = -Infinity;
+    this.sharpenTimer = null;
     this.stats = { frames: [], drawn: 0, deepest: 0, chosen: 0, slotsUsed: 0, requests: 0, errors: [], ready: false };
   }
 
@@ -104,7 +108,9 @@ export class Engine {
   render() {
     const started = performance.now();
     const gl = this.gl;
-    const ratio = window.devicePixelRatio || 1;
+    // fewer pixels while the camera moves (smooth on big screens), sharp again once it stops
+    const moving = performance.now() - this.lastMoved < SHARPEN_AFTER_MS;
+    const ratio = moving ? Math.min(window.devicePixelRatio || 1, MOVING_PIXEL_RATIO) : window.devicePixelRatio || 1;
     const width = Math.max(1, Math.round(this.canvas.clientWidth * ratio));
     const height = Math.max(1, Math.round(this.canvas.clientHeight * ratio));
     if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -127,6 +133,7 @@ export class Engine {
       heightPixels: height,
       heightRange: this.selectionHeights,
       pixelsPerCell: this.options.pixelsPerCell || 1.0,
+      forcedCell: this.options.resolution > 0 ? this.options.resolution : null,
       maxPatches: this.maxPatches,
     });
     this.wanted.clear();
@@ -191,6 +198,16 @@ export class Engine {
     stats.frames.push({ at: started, ms: performance.now() - started });
     if (stats.frames.length > 600) stats.frames.shift();
     return true;
+  }
+
+  /** The camera moved: draw now at fewer pixels, and sharp again once it stops. */
+  moved() {
+    this.lastMoved = performance.now();
+    this.dirty = true;
+    clearTimeout(this.sharpenTimer);
+    this.sharpenTimer = setTimeout(() => {
+      this.dirty = true;
+    }, SHARPEN_AFTER_MS + 20);
   }
 
   /** Ask for the tiles a patch needs (lower priority numbers first). */
