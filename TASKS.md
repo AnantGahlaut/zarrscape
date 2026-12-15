@@ -52,30 +52,38 @@ class Store:
     @classmethod
     def create(cls, path, base, *, base_kind="terrain", crs="auto", resolution="native", bounds=None,
                bounds_crs="store", resampling="auto", band=1, nodata="file", units="file", vertical_units="file",
-               scale=1.0, offset=0.0, title=None, overwrite=False, tiles_per_shard=64, compression_level=6,
+               scale=1.0, offset=0.0, title=None, overwrite=False, tiles_per_shard=64, compression_level=1,
                precision="auto", precise=True, transform=None, label=None, workers=None) -> "Store"
         # base: anything add_layer takes that has a CRS. Writes the base as a layer named "base" and, when
         # base_kind == "terrain", sets it as the ground. Rerunning an unfinished create finishes it.
     @classmethod
     def open(cls, path) -> "Store"
     def add_layer(self, key, source, *, kind="continuous", resolution="base", resampling="auto", coarsen="auto",
-                  levels="auto", classes=None, colormap=None, range=None, date=None, band=1, nodata="file",
-                  units="file", vertical_units="file", scale=1.0, offset=0.0, precision="auto", precise=True,
-                  transform=None, label=None, workers=None, resume=True) -> None
+                  levels="auto", classes=None, colormap=None, range=None, date=None, band=1, bands="all",
+                  band_names=None, views=None, nodata="file", units="file", vertical_units="file", scale=1.0,
+                  offset=0.0, precision="auto", precise=None, transform=None, label=None, workers=None,
+                  resume=True) -> None
         # source: a path / URL GDAL can open, a Zarr array path ("data.zarr/sst"), a zarr.Array, an xarray DataArray
         # (2D, with a CRS), or (array, Grid); an array without a CRS must have the base's shape.
+        # kind="bands" (PLAN D29): a multi-band file / URL (bands="all" or e.g. [4, 3, 2]), a 3D DataArray, or a list
+        # of single-band sources (paths, URLs, (path, band), (array, Grid), 2D DataArrays), each mapped with its own
+        # resampling; band_names default to the file's band descriptions / file names / band coordinate.
         # precision: "auto" or the int16 step to use (e.g. 0.01).
-        # precise: keep a full-precision copy of level 0 in the source's own dtype (PLAN D14)
+        # precise: keep a full-precision copy of level 0 in the source's own dtype (PLAN D14); default: yes, except
+        # band layers
+        # views (band layers): {name: [band names]}: 1 = a band, 2 = normalised difference, 3 = RGB; default "true
+        # colour" when bands are named red, green and blue (any band can always be shown on its own)
         # levels: "auto" or explicit cell sizes, e.g. [3, 6, 15, 30, 60, 99] (whole multiples of the first)
     def set_ground(self, key) -> None
-    def rebuild(self, resolution=None, *, workers=None, sources=None, transforms=None) -> None
+    def rebuild(self, resolution=None, *, workers=None, sources=None, transforms=None, changes=None) -> None
         # every layer from its recipe, beside the store, then swapped in; sources / transforms = {key: ...} for
         # what a recipe can't keep (arrays, functions)
     def rebuild_layer(self, key, *, workers=None, resume=True, **changes) -> None   # one layer, changed choices
     def remove_layer(self, key) -> None
     def describe(self) -> str                                         # readable table
-    def read(self, key, level=0, window=None, precise=False) -> np.ndarray   # NaN = no data; precise=True reads the
-                                                                      # full-precision copy (its own dtype, level 0)
+    def read(self, key, level=0, window=None, precise=False, band=None) -> np.ndarray
+        # NaN = no data; precise=True reads the full-precision copy (its own dtype, level 0); a band layer gives
+        # (band, rows, cols), or one band with band= (a name or a number from 0)
     def validate(self) -> list[str]                                   # problems found (empty list = valid)
     # properties: path, grid (the base grid), ground, layers (list of layer dicts as in A3), build
 ```
@@ -111,22 +119,41 @@ class Store:
                  "resolution": "native -> 3 m", "resampling": "auto -> bilinear (...)", "coarsen": "mean",
                  "levels": "auto", "nodata": -9999, "scale": 1.0, "offset": 0.0,
                  "arguments": {"source": "dem.tif", "resolution": "native", "...": "the choices as given"}},
-      "levels": [{"path": "base/0", "cell": 3.0, "shape": [5515, 5059]},
-                 {"path": "base/1", "cell": 6.0, "shape": [2758, 2530]}],
-      "precise": {"path": "base/precise", "dtype": "float64", "cell": 3.0, "shape": [5515, 5059]}
+      "levels": [{"path": "base/0", "cell": 3.0, "shape": [5515, 5059], "tiles_per_shard": 4},
+                 {"path": "base/1", "cell": 6.0, "shape": [2758, 2530], "tiles_per_shard": 2}],
+      "precise": {"path": "base/precise", "dtype": "float64", "cell": 3.0, "shape": [5515, 5059],
+                  "tiles_per_shard": 4}
+    },
+    {
+      "key": "landsat8@2021-03-16", "kind": "bands", "label": "Landsat 8", "units": "reflectance",
+      "scale_factor": null, "add_offset": null, "stats": null, "range": null, "colormap": "greys",
+      "bands": [{"name": "green", "scale_factor": 0.0001, "add_offset": 0.35, "range": [0.12, 0.81],
+                 "stats": {"p2": 0.12, "p98": 0.81, "min": 0.02, "max": 1.1, "valid_fraction": 1.0}}, "..."],
+      "views": {"true colour": {"type": "rgb", "bands": ["red", "green", "blue"]},
+                "snow index": {"type": "normalized_difference", "bands": ["green", "swir"]}},
+      "levels": [{"path": "landsat8@2021-03-16/0", "cell": 30.0, "shape": [552, 506], "tiles_per_shard": 1}],
+      "precise": null, "...": "the other fields as above"
     }
   ]
 }
 ```
 - `precise` is null when the layer has no full-precision copy. It is sharded like the display levels (256 x 256 tiles,
-  64 x 64 per shard, gzip), so the viewer can read one cell's exact value with two range requests.
+  gzip), so the viewer can read one cell's exact value with two range requests.
+- A band layer (`"kind": "bands"`, PLAN D29) has `bands` (each with its own `scale_factor`, `add_offset`, `stats` and
+  `range`) and `views` (`"band"`: 1 band with the layer's colormap; `"normalized_difference"`: (a - b) / (a + b) of 2
+  bands, clipped to -1..1; `"rgb"`: 3 bands, each stretched over its own `range`); its own `scale_factor`,
+  `add_offset`, `stats` and `range` are null. Its arrays are (band, y, x): chunks (1, 256, 256), so each tile holds
+  one band and the viewer fetches only the bands a view uses.
 - `classes` (categorical only): `[{"value": 41, "name": "Deciduous forest", "color": "#68ab5f"}, ...]`.
 - `levels`: each level's cell is a whole multiple of level 0's: 1, 2, 4, ... for the auto pyramid, or any list
   (e.g. 3, 6, 15, 30 m); a level's shape is level 0's divided by that multiple, rounded up.
 - `recipe` holds readable notes (what "auto" became) and `arguments`, the choices as given, which `rebuild` reruns.
-- Every array has the same origin as the base grid. Tile size 256 x 256, shard 64 x 64 tiles (16,384 cells),
-  shard key `"<path>/c/<shard_row>/<shard_col>"`, sharding index at the end (`offset`, `nbytes` as uint64 per tile,
-  C order, then 4 bytes crc32c). An empty tile has both = 2^64 - 1. A missing shard file = no data.
+- Every array has the same origin as the base grid. Tile size 256 x 256; each array's shard is `tiles_per_shard` x
+  `tiles_per_shard` tiles (listed per level and precise copy: the largest power of two up to the store's
+  `tiles_per_shard` that still gives the array at least 16 shards, PLAN D30); shard key
+  `"<path>/c/<shard_row>/<shard_col>"`, or `"<path>/c/<band>/<shard_row>/<shard_col>"` for a band layer; sharding
+  index at the end (`offset`, `nbytes` as uint64 per tile, C order, then 4 bytes crc32c). An empty tile has both =
+  2^64 - 1. A missing shard file = no data. Tiles are gzip (level 1 by default, PLAN D31).
 
 ### A4. The kinds table (`src/zarrscape/kinds.py`)
 
@@ -139,7 +166,8 @@ value_range)` for each kind (approved by Anant on 2026-12-13; see QUESTIONS.md Q
 - `fraction` (mean, bilinear, average, greens 0–1, None, 0.0001);
 - `phase` (phase-mean, nearest, phase-mean, cyclic, rad, 0.0001): wrapped phase must never be interpolated across
   the ±π jump; going coarser uses the circular mean;
-- `categorical` (mode, nearest, mode, categorical (the class colours), None, 1).
+- `categorical` (mode, nearest, mode, categorical (the class colours), None, 1);
+- `bands` (mean, bilinear, average, greys, None, auto per band): several bands, e.g. a satellite image (PLAN D29).
 
 `kind_info(kind)` raises `ValueError` for an unknown kind, naming the valid kinds (PLAN D15).
 `pick_scale(values, kind, precision="auto")` picks an int16 scale and offset that fit the data's range:
@@ -163,6 +191,7 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 | 3 | Store core: Zarr v3 sharded writing, zarrscape.json, read, validate | 1, 2 | ✅ 2026-12-13 |
 | 4 | readers.py: any GDAL file onto the base; block-wise, parallel, resumable | 3 | ✅ 2026-12-14 |
 | 5 | examples.py: synthetic site + the on-the-fly giant test scene | 3 | ✅ 2026-12-14 |
+| 5b | Multi-band layers (RGB, band indexes) + shard sizes that use every core (PLAN D29, D30) | 4, 5 | 🟨 2026-12-14 |
 | **M1** | **check-in: a DEM in degrees + a 30 m layer → a valid store; a 20 GB store builds with small memory** | 4, 5 | |
 | 6 | server.py + view.py: local server with ranges, app window / tab / Jupyter | 3 | ⬜ |
 | 7 | viewer engine: per-tile detail, tile cache, precision, sharded reader | 5, 6 | ⬜ |
@@ -308,6 +337,24 @@ reviewer's findings are fixed** (CLAUDE.md, quality gate). That isn't repeated b
 - **Done when:** the synthetic store validates; the giant server answers zarrscape.json and random tiles at levels
   0, 10 and 19 in under 50 ms each; banner_summit builds from a local copy of the bundle (tests never need the
   network; one network test is marked slow); all are covered by tests.
+
+### WP5b. Multi-band layers + faster medium-sized builds (PLAN D29, D30)
+- `add_layer(key, source, kind="bands", bands="all", band_names=None, views=None, ...)`:
+  - `source`: a multi-band file (all bands, or `bands=[4, 3, 2]`), or a list of single-band sources (paths, URLs,
+    `(path, band)` pairs or `(array, Grid)`), each mapped onto the layer's grid with its own resampling;
+  - stored as (band, y, x) int16 arrays: chunks (1, 256, 256), shards (1, S, S); each band its own scale, offset and
+    statistics; mean coarsening per band; no precise copy unless asked;
+  - `views`: `{name: [band names]}`: 1 name = one band, 2 = normalised difference (a - b) / (a + b), 3 = RGB;
+    default: "true colour" when red, green and blue are named (any band can always be shown on its own, so single
+    bands need no view).
+- zarrscape.json: a band layer lists `bands` (name, scale_factor, add_offset, stats) and `views`; every level lists
+  its `tiles_per_shard`.
+- Shard size per array (D30); `validate()`, `read(..., band=)`, `describe()`, recipes and rebuilds cover band layers.
+- Banner Summit: Landsat 8, Sentinel-2 and NAIP become band layers with true colour, false colour and the snow
+  index as views.
+- **Done when:** tests cover a 5-band file, a list of single-band files at different cell sizes, views, a band
+  layer read back within each band's step, xarray opening a band level, the viewer's way of reading one band's
+  tile from shard bytes, rebuilds; and two 100 MB single-band files build at least 3 x faster than before (28 s).
 
 ### WP6. server.py + view.py
 - `serve(path, port=None) -> url`: a threaded local HTTP server for one store plus the packaged viewer. It

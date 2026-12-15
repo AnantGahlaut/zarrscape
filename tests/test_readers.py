@@ -812,7 +812,7 @@ def test_rebuilds_keep_classes_ranges_bounds_and_the_ground(tmp_path, site):
 
 
 def test_an_explicit_level_build_resumes_where_it_stopped(tmp_path, monkeypatch):
-    monkeypatch.setattr(store_module, "PIECE_SIZE", 64)  # 16 pieces per level-1 shard
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 64)  # level 1 (200 x 200) in 16 pieces, level 2 (67 x 67) in 4
     base_file = write_tiff(
         tmp_path / "dem.tif", hills(600, 600), f"EPSG:{UTM_11N}", from_origin(600000, 5000000, 10, 10), units="m"
     )
@@ -824,17 +824,18 @@ def test_an_explicit_level_build_resumes_where_it_stopped(tmp_path, monkeypatch)
 
     def failing_coarsen(block, how, factor=2):
         calls[0] += 1
-        if calls[0] > 5:
+        if calls[0] > 18:  # level 1's shard is finished; level 2's isn't
             raise OSError("disk unplugged")
         return original(block, how, factor)
 
     monkeypatch.setattr(store_module, "coarsen", failing_coarsen)
     with pytest.raises(OSError, match="disk unplugged"):
         store.add_layer("depth", base_file, levels=[10, 30, 90], workers=1)
-    monkeypatch.setattr(store_module, "coarsen", original)
     progress = (store.path / "_build" / "depth" / "progress.txt").read_text().splitlines()
-    assert sum(line.startswith("1 ") for line in progress) == 5  # five level-1 pieces were finished
+    assert "1 0 0" in progress and not any(line.startswith("2 ") for line in progress)
+    calls[0] = -1000
     store.add_layer("depth", base_file, levels=[10, 30, 90], workers=1)
+    assert calls[0] == -1000 + 4  # only level 2 was written again
     for level in range(3):
         assert np.array_equal(store.read("depth", level), finished.read("depth", level), equal_nan=True)
     assert store.validate() == []

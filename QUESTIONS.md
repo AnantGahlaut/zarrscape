@@ -76,7 +76,7 @@ Blocking: nothing.
 **Answer:**
 
 ## Q7 (2026-12-14, WP5): where does the Banner Summit data bundle live?
-Context: `zs.examples.banner_summit()` needs about 90 MB of public data (3 m LiDAR DEM and March 2021 snow depth,
+Context: `zs.examples.banner_summit()` needs about 105 MB of public data (3 m LiDAR DEM and March 2021 snow depth,
 cropped Landsat 8 and NAIP) somewhere anyone can download it; it can't go in the pip package. The bundle is prepared
 (not uploaded). The zarrscape repo is private until release, so its releases can't be downloaded publicly yet.
 Options: A: attach it to zarrscape's own GitHub release when the repo goes public for v0.1 (the upload becomes a

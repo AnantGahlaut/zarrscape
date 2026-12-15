@@ -75,9 +75,11 @@ class Raster:
     vertical_crs_metres: float | None  # metres per height unit of the vertical CRS, if it has one
     classes: dict[float, tuple[str | None, str | None]] | None  # value: (name, colour) from the file
     name: str  # for messages and recipes: a path, "zarr array 'sst'", "xarray DataArray 'sst'", ...
+    description: str | None  # the band's own name in the file (e.g. GDAL's band description), if it has one
     identity: dict[str, Any] | None  # path, size and modified time of a local file (None for anything else)
     read: Callable[[int, int, int, int], NDArray[Any]]
     close: Callable[[], None]
+    band: int = 1  # which band of the file (part of a build's fingerprint: two bands of one file differ)
 
     @property
     def is_north_up(self) -> bool:
@@ -143,6 +145,124 @@ def open_file(source: str | Path, *, band: int = 1) -> Raster:
     return _gdal_raster(str(source), band)
 
 
+def open_bands(source: Any, *, bands: Any = "all") -> list[Raster]:
+    """Open the bands of a band layer, each as its own :class:`Raster` (PLAN D29).
+
+    Parameters
+    ----------
+    source
+        A multi-band file or URL; a 3D xarray DataArray (a band dimension, then y and x); or a list of single-band
+        sources: paths or URLs (band 1), ``(path, band)`` pairs, ``(array, Grid)`` pairs or 2D DataArrays.
+    bands : default "all"
+        For a multi-band file or DataArray: "all", or the band numbers to keep, counted from 1 (e.g. ``[4, 3, 2]``).
+
+    Raises
+    ------
+    ValueError
+        For a source that isn't one of these, a band that doesn't exist, or ``bands`` with a list of sources.
+
+    Examples
+    --------
+    >>> rasters = open_bands("landsat.tif", bands=[4, 3, 2])  # doctest: +SKIP
+    """
+    if isinstance(source, list):
+        if bands != "all":
+            raise ValueError("bands= picks the bands of one file; with a list of sources, list just the ones you want")
+        return _open_each(source)
+    if type(source).__name__ == "DataArray" and type(source).__module__.startswith("xarray") and source.ndim == 3:
+        y_name, x_name = _xarray_dimensions(source.isel({source.dims[0]: 0}))
+        band_name = next(str(dim) for dim in source.dims if str(dim) not in (y_name, x_name))
+        numbers = _band_numbers(bands, source.sizes[band_name], "the DataArray")
+        rasters = _open_each([source.isel({band_name: number - 1}) for number in numbers])
+        if band_name in source.coords:
+            # the band coordinate's labels name the bands ("red", ...; numbers become "band 1", ...)
+            for raster, number in zip(rasters, numbers, strict=True):
+                label = source.coords[band_name].values[number - 1].item()
+                raster.description = label if isinstance(label, str) else f"band {label}"
+        return rasters
+    if isinstance(source, str | Path):
+        environment = {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"} if "://" in str(source) else {}
+        with rasterio.Env(**environment), rasterio.open(source) as dataset:
+            count = dataset.count
+        return _open_each([(source, number) for number in _band_numbers(bands, count, str(source))])
+    raise ValueError(
+        "a band layer's source is a multi-band file or URL, a 3D xarray DataArray, or a list of single-band sources"
+    )
+
+
+def _band_numbers(bands: Any, count: int, name: str) -> list[int]:
+    """Check which bands to keep (counted from 1)."""
+    if isinstance(bands, str):
+        if bands != "all":
+            raise ValueError(f"bands must be 'all' or a list of band numbers; got {bands!r}")
+        return list(range(1, count + 1))
+    numbers = [int(number) for number in bands]
+    if not numbers or any(not 1 <= number <= count for number in numbers):
+        raise ValueError(f"{name} has bands 1 to {count}; got {list(bands)}")
+    return numbers
+
+
+def _open_each(sources: list[Any]) -> list[Raster]:
+    """Open single-band sources (``(path, band)``, paths, ``(array, Grid)``, DataArrays); close all on failure."""
+    rasters: list[Raster] = []
+    try:
+        for item in sources:
+            pair = isinstance(item, tuple) and len(item) == 2
+            if pair and isinstance(item[0], str | Path) and isinstance(item[1], int) and not isinstance(item[1], bool):
+                rasters.append(open_file(item[0], band=item[1]))
+                continue
+            raster = open_raster(item)
+            if raster is None:
+                raise ValueError(
+                    f"{type(item).__name__} has no place on Earth: give a file, (array, Grid), or a DataArray with "
+                    "a CRS"
+                )
+            if raster.description is None and isinstance(item, str | Path):
+                raster.description = Path(str(item).split("?")[0]).stem  # e.g. "B03" for ".../B03.tif"
+            if raster.description is None and type(item).__name__ == "DataArray" and isinstance(item.name, str):
+                raster.description = item.name
+            rasters.append(raster)
+    except BaseException:
+        for raster in rasters:
+            raster.close()
+        raise
+    return rasters
+
+
+def band_names(rasters: list[Raster], chosen: list[str] | None) -> list[str]:
+    """Name each band: the user's names, else the file's own (band descriptions, file names), else "band <n>".
+
+    Names are made unique ("red", "red 2", ...).
+
+    Raises
+    ------
+    ValueError
+        If ``chosen`` doesn't have one name per band, or repeats a name.
+
+    Examples
+    --------
+    >>> band_names([], None)
+    []
+    """
+    if chosen is not None:
+        names = [str(name) for name in chosen]
+        if len(names) != len(rasters):
+            raise ValueError(f"band_names has {len(names)} names for {len(rasters)} bands")
+        if len(set(names)) != len(names):
+            raise ValueError(f"band_names repeats a name: {names}")
+        return names
+    names = []
+    for number, raster in enumerate(rasters, start=1):
+        name = raster.description or f"band {number}"
+        candidate = name
+        copy = 2
+        while candidate in names:
+            candidate = f"{name} {copy}"
+            copy += 1
+        names.append(candidate)
+    return names
+
+
 def _gdal_raster(path: str, band: int) -> Raster:
     """Open one band of anything GDAL reads (each worker thread gets its own handle: GDAL handles aren't shared)."""
     # for a URL, GDAL would otherwise list the remote folder looking for side files: slow, and not needed
@@ -156,6 +276,7 @@ def _gdal_raster(path: str, band: int) -> Raster:
         dtype = np.dtype(dataset.dtypes[band - 1])
         nodata = dataset.nodatavals[band - 1]
         unit_tag = dataset.units[band - 1] or None
+        band_description = dataset.descriptions[band - 1] or None
         try:
             colours = dataset.colormap(band)
         except ValueError:
@@ -199,8 +320,10 @@ def _gdal_raster(path: str, band: int) -> Raster:
         vertical_crs_metres=_vertical_crs_metres(full_crs),
         classes=_gdal_classes(colours, local_file, band),
         name=path,
+        description=band_description,
         identity=identity,
         read=read,
+        band=band,
         close=close,
     )
     return _north_up(raster)
@@ -273,6 +396,7 @@ def _zarr_raster(array: zarr.Array[Any], parent: zarr.Group | None, name: str, r
         vertical_crs_metres=_vertical_crs_metres(crs),
         classes=None,
         name=name,
+        description=None,
         identity=None,
         read=read,
         close=lambda: None,
@@ -328,6 +452,7 @@ def _xarray_raster(data_array: Any) -> Raster:
         vertical_crs_metres=_vertical_crs_metres(crs),
         classes=None,
         name=name,
+        description=None,
         identity=None,
         read=read,
         close=lambda: None,
@@ -355,6 +480,7 @@ def array_raster(values: Any, grid: Grid) -> Raster:
         vertical_crs_metres=None,
         classes=None,
         name="array",
+        description=None,
         identity=None,
         read=read,
         close=lambda: None,
@@ -1089,6 +1215,36 @@ class MappedRaster:
         if row_start >= row_stop or col_start >= col_stop:
             return None
         return row_start, row_stop, col_start, col_stop
+
+
+class BandStack:
+    """Several rasters seen on one target grid as one source of (band, rows, cols) blocks, for a band layer.
+
+    Each band is mapped onto the grid with its own resampling method (bands can come at different cell sizes, e.g.
+    Sentinel-2's 10 m and 20 m bands); blocks are float64 with NaN for no data.
+    """
+
+    def __init__(self, rasters: list[Raster], target: Grid, methods: list[str]) -> None:
+        """Map each raster onto ``target`` with its method."""
+        self.bands = [MappedRaster(raster, target, method) for raster, method in zip(rasters, methods, strict=True)]
+        self.target = target
+        self.shape = target.shape
+        self.dtype = np.dtype("float64")
+        self.nodata = None
+
+    def may_have_data(self, rows: slice, cols: slice) -> bool:
+        """Whether any band can have data in the block."""
+        return any(band.may_have_data(rows, cols) for band in self.bands)
+
+    def __getitem__(self, key: tuple[slice, slice]) -> NDArray[np.float64]:
+        """Read one block of every band: (band, rows, cols)."""
+        blocks = []
+        for band in self.bands:
+            block = np.asarray(band[key], dtype=np.float64)
+            if band.nodata is not None:
+                block[block == band.nodata] = np.nan
+            blocks.append(block)
+        return np.stack(blocks)
 
 
 def _lines_up(raster: Raster, target: Grid) -> tuple[int, int] | None:

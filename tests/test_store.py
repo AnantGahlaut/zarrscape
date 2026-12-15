@@ -168,17 +168,26 @@ def test_xarray_opens_a_layer_with_its_levels_decoded(store):
     assert np.nanmax(np.abs(decoded - terrain())) <= store.layers[0]["scale_factor"] / 2 + 1e-6
 
 
-def test_a_tile_can_be_read_from_the_shard_bytes_alone_like_the_viewer_does(store):
-    # TASKS.md A3: shard "<path>/c/<shard row>/<shard col>", index at the end (offset, nbytes) uint64 per tile
-    # in C order + 4 bytes crc32c; a tile is gzip'd little-endian int16, 256 x 256
-    layer = store.layers[0]
-    tiles_per_shard = 2
-    shard_bytes = (store.path / "base/0/c/0/1").read_bytes()
+def tile_from_shard_bytes(store_path, level, tile_row, tile_col, band=None):
+    """Read one tile the way the viewer does, from zarrscape.json's rules alone (TASKS.md A3).
+
+    The shard is "<path>/c/[<band>/]<shard row>/<shard col>"; its index sits at the end: (offset, nbytes) as
+    uint64 per tile in C order, then 4 bytes of crc32c; a tile is gzip'd little-endian int16, 256 x 256.
+    """
+    tiles_per_shard = level["tiles_per_shard"]
+    shard = [str(tile_row // tiles_per_shard), str(tile_col // tiles_per_shard)]
+    if band is not None:
+        shard.insert(0, str(band))
+    shard_bytes = (store_path / level["path"] / "c").joinpath(*shard).read_bytes()
     index = shard_bytes[-(tiles_per_shard * tiles_per_shard * 16 + 4) : -4]
-    tile_row, tile_col = 1, 0  # tile (1, 2) of the level = tile (1, 0) of shard (0, 1)
-    entry = tile_row * tiles_per_shard + tile_col
+    entry = (tile_row % tiles_per_shard) * tiles_per_shard + tile_col % tiles_per_shard
     offset, nbytes = struct.unpack("<QQ", index[entry * 16 : entry * 16 + 16])
-    tile = np.frombuffer(gzip.decompress(shard_bytes[offset : offset + nbytes]), dtype="<i2").reshape(256, 256)
+    return np.frombuffer(gzip.decompress(shard_bytes[offset : offset + nbytes]), dtype="<i2").reshape(256, 256)
+
+
+def test_a_tile_can_be_read_from_the_shard_bytes_alone_like_the_viewer_does(store):
+    layer = store.layers[0]
+    tile = tile_from_shard_bytes(store.path, layer["levels"][0], 1, 2)  # the last column: partly beyond the edge
     decoded = tile * layer["scale_factor"] + layer["add_offset"]
     expected = terrain()[256:512, 512:520]
     assert np.max(np.abs(decoded[:, :8] - expected)) <= layer["scale_factor"] / 2 + 1e-9
@@ -352,7 +361,8 @@ def test_describe_lists_the_grid_and_every_layer(store):
 
 
 def test_validate_finds_a_damaged_shard_and_a_wrong_ground(store):
-    shard = store.path / "base" / "0" / "c" / "0" / "0"
+    # the coarsest level has one shard, so validate's random sample always reads it
+    shard = store.path / store.layers[0]["levels"][-1]["path"] / "c" / "0" / "0"
     shard.write_bytes(shard.read_bytes()[:-20])
     problems = store.validate()
     assert any("a shard can't be read" in problem for problem in problems)
@@ -726,7 +736,8 @@ def test_removed_layers_and_unfinished_builds_stay_out_of_the_consolidated_metad
     store.add_layer("snow", np.ones((600, 520)))
     store.remove_layer("snow")
     with pytest.raises(RuntimeError):
-        store.add_layer("depth", FailingValues(terrain(), reads_before_failing=4), workers=1)
+        # 9 pieces: the scan reads them all, then the write fails part-way
+        store.add_layer("depth", FailingValues(terrain(), reads_before_failing=11), workers=1)
     store.set_ground("base")  # any change refreshes the consolidated metadata
     listed = json.loads((store.path / "zarr.json").read_text())["consolidated_metadata"]["metadata"]
     assert not any(path.startswith(("snow", "_build")) for path in listed)
@@ -779,6 +790,41 @@ def test_other_workers_stop_at_their_next_piece_after_a_failure(tmp_path, monkey
         store.add_layer("snow", OneShardFails(), workers=2)
     progress = (store.path / "_build" / "snow" / "progress.txt").read_text().splitlines()
     assert sorted(progress) == ["0 0 0", "0 0 256", "0 0 512"]
+
+
+def test_a_worker_stopped_part_way_through_a_shard_leaves_no_half_written_files(tmp_path, monkeypatch):
+    # 2,048 x 2,048 cells: shards of 2 x 2 tiles (16 shards), each written in 4 pieces of 256 x 256
+    monkeypatch.setattr(store_module, "PIECE_SIZE", 256)
+    size = 2048
+    grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (size, size))
+    store = Store.create(tmp_path / "s.zarr", base=(GeneratedValues(size)[0:size, 0:size], grid), tiles_per_shard=2)
+    assert store.layers[0]["levels"][0]["tiles_per_shard"] == 2
+    other_shard_started = threading.Event()
+    first_shard_failed = threading.Event()
+    reads = {}
+
+    class OneShardFails(GeneratedValues):
+        def __getitem__(self, key):
+            rows, cols = key
+            corner = (rows.start, cols.start)
+            reads[corner] = reads.get(corner, 0) + 1
+            if reads[corner] == 2 and corner == (0, 512):
+                # the other shard's first piece (level 0): finish it only after the first shard has failed
+                other_shard_started.set()
+                first_shard_failed.wait(timeout=10)
+            if reads[corner] == 2 and corner == (0, 256):
+                # the first shard's second piece
+                other_shard_started.wait(timeout=10)
+                first_shard_failed.set()
+                raise RuntimeError("disk unplugged")
+            return super().__getitem__(key)
+
+    with pytest.raises(RuntimeError, match="disk unplugged"):
+        store.add_layer("snow", OneShardFails(size), workers=2)
+    # neither shard was finished: no shard file, no half-written file, nothing recorded
+    assert not list(store.path.rglob("*.partial"))
+    assert not [path for path in (store.path / "snow").rglob("*") if path.is_file() and "c" in path.parts]
+    assert not (store.path / "_build" / "snow" / "progress.txt").exists()
 
 
 def test_nested_lists_are_values_too(store):

@@ -34,9 +34,8 @@ from zarr.core.buffer import default_buffer_prototype
 
 from zarrscape import __version__
 from zarrscape.grid import Grid
-from zarrscape.kinds import kind_info
 from zarrscape.pyramid import NO_DATA, TILE_SIZE, level_shapes, pack
-from zarrscape.readers import MappedRaster, choose_resampling, layer_grid, open_file, source_cell
+from zarrscape.readers import open_file
 from zarrscape.store import DESCRIPTION_FILE, FORMAT_VERSION, Store
 
 # the synthetic site: made up, at real UTM 11N coordinates in the mountains of central Idaho
@@ -683,15 +682,25 @@ BANNER_FILES = {
     "banner_summit_dem_3m_dm.tif": "49fce9a2df70a55a5f13feeec277125f7d65ba8c6b6d30e4b46556166dfd4862",
     "banner_summit_snow_depth_2021-03-15_3m_mm.tif": "89f856e84ebb756c0e0e8d347324100291633c43938226beaf06bfd918607284",
     "banner_summit_landsat8_2021-03-16_30m.tif": "01e6ce056e4c613a2440372bc4ff977d861e5f20de3dfb4faf206e19cfdd28a6",
+    "banner_summit_naip_2021_rgb_3m.tif": "8ef8580cc2023bb5e079f04782daf54872993225fddaa4c7bd8427c3c971015e",
     "banner_summit_naip_2021_nir_3m.tif": "1fc118169f95667acf030148325989206f3eb11bf07c873e6a2d6453dba677be",
-}  # the bundle's true-colour NAIP file is for 0.2's RGB layers, so it isn't downloaded yet
+}
 BANNER_FOLDER = "banner_summit_v1"
 BANNER_TITLE = "Banner Summit, Idaho"
 # Sentinel-2, 14 March 2021 (one day before the LiDAR flight), read straight from the public archive on AWS
 BANNER_SENTINEL_2 = (
     "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/11/T/PK/2021/3/S2A_11TPK_20210314_1_L2A/"
 )
+BANNER_SENTINEL_BANDS = {"blue": "B02", "green": "B03", "red": "B04", "nir": "B08", "swir": "B11"}  # 10 m; B11 20 m
 BANNER_SNOW_LEVELS = [3, 6, 15, 30, 60, 99]  # the AGU page's levels for the 3 m LiDAR
+# the satellite layers' views: snow is bright in green and dark in shortwave infrared, so its normalised difference
+# (the snow index, NDSI) is above about 0.4 over snow; in false colour snow is cyan and vegetation green
+SATELLITE_VIEWS = {
+    "true colour": ["red", "green", "blue"],
+    "false colour": ["swir", "nir", "red"],
+    "snow index": ["green", "swir"],
+}
+NAIP_VIEWS = {"true colour": ["red", "green", "blue"], "colour infrared": ["nir", "red", "green"]}
 LANDSAT_SCALE = 0.0000275  # Landsat Collection 2 surface reflectance = value x scale + offset
 LANDSAT_OFFSET = -0.2
 # Sentinel-2 L2A surface reflectance = value x scale: the archive's copy of this scene already has the -0.1 offset
@@ -707,17 +716,20 @@ def banner_summit(
     overwrite: bool = False,
     workers: int | None = None,
 ) -> Store:
-    """Build Banner Summit, Idaho: LiDAR terrain and snow depth with satellite snow maps (PLAN D27, D28).
+    """Build Banner Summit, Idaho: LiDAR terrain and snow depth with satellite images (PLAN D27, D29).
 
     Layers:
 
     - ``base``: bare-earth elevation from airborne LiDAR, 3 m;
     - ``snow_depth@2021-03-15``: LiDAR snow depth, 3 m, with levels 3 / 6 / 15 / 30 / 60 / 99 m;
-    - ``snow_index_landsat8@2021-03-16``: the normalised difference snow index (NDSI), 30 m;
-    - ``near_infrared_naip``: NAIP aerial near-infrared, September 2021, 3 m;
-    - with ``sentinel``: ``snow_index_sentinel2@2021-03-14`` and ``near_infrared_sentinel2@2021-03-14``, 9 m.
+    - ``landsat8@2021-03-16``: Landsat 8 surface reflectance, 30 m, bands blue, green, red, nir and swir, with views
+      true colour, false colour and snow index;
+    - ``naip``: NAIP aerial image, September 2021, 3 m, bands red, green, blue and nir, with views true colour and
+      colour infrared;
+    - with ``sentinel``: ``sentinel2@2021-03-14``, Sentinel-2 surface reflectance on 9 m cells, the same bands and
+      views as Landsat.
 
-    The bundle's files (about 90 MB) are downloaded once into zarrscape's cache folder (see
+    The bundle's files (about 105 MB) are downloaded once into zarrscape's cache folder (see
     :func:`download_banner_data`); Sentinel-2 is read from the public archive on AWS, only the window over Banner.
 
     Parameters
@@ -745,7 +757,7 @@ def banner_summit(
 
     Examples
     --------
-    The first run downloads about 90 MB:
+    The first run downloads about 105 MB:
 
     >>> banner = banner_summit("banner.zarr")  # doctest: +SKIP
     >>> banner.describe()  # doctest: +SKIP
@@ -779,19 +791,33 @@ def banner_summit(
             precise=False,
             workers=workers,
         )
-    if "snow_index_landsat8@2021-03-16" not in built:
-        landsat = folder / "banner_summit_landsat8_2021-03-16_30m.tif"
-        snow_index, grid = _snow_index(store.grid, (landsat, 2), (landsat, 5), LANDSAT_SCALE, LANDSAT_OFFSET)
-        _add_snow_index(store, "snow_index_landsat8", "2021-03-16", "Snow index (Landsat 8)", snow_index, grid, workers)
-    if "near_infrared_naip" not in built:
+    if "landsat8@2021-03-16" not in built:
         store.add_layer(
-            "near_infrared_naip",
-            folder / "banner_summit_naip_2021_nir_3m.tif",
+            "landsat8",
+            folder / "banner_summit_landsat8_2021-03-16_30m.tif",
+            kind="bands",
+            band_names=["blue", "green", "red", "nir", "swir"],
+            views=SATELLITE_VIEWS,
+            date="2021-03-16",
+            resolution="native",
+            scale=LANDSAT_SCALE,
+            offset=LANDSAT_OFFSET,
+            units="reflectance",
+            precision=0.0001,
+            label="Landsat 8",
+            workers=workers,
+        )
+    if "naip" not in built:
+        colour = folder / "banner_summit_naip_2021_rgb_3m.tif"
+        store.add_layer(
+            "naip",
+            [(colour, 1), (colour, 2), (colour, 3), (folder / "banner_summit_naip_2021_nir_3m.tif", 1)],
+            kind="bands",
+            band_names=["red", "green", "blue", "nir"],
+            views=NAIP_VIEWS,
             units="0-255",
             precision=1,
-            colormap="greys",
-            label="Near-infrared (NAIP, Sep 2021)",
-            precise=False,
+            label="NAIP aerial image (Sep 2021)",
             workers=workers,
         )
     if sentinel:
@@ -834,85 +860,29 @@ def _check_sentinel() -> None:
 
 
 def _add_sentinel(store: Store, built: set[str], workers: int | None) -> None:
-    """Add the Sentinel-2 snow index and near-infrared layers (whichever aren't built yet)."""
-    if "snow_index_sentinel2@2021-03-14" not in built:
-        snow_index, grid = _snow_index(
-            store.grid, (BANNER_SENTINEL_2 + "B03.tif", 1), (BANNER_SENTINEL_2 + "B11.tif", 1), SENTINEL_SCALE, 0.0
-        )
-        _add_snow_index(
-            store, "snow_index_sentinel2", "2021-03-14", "Snow index (Sentinel-2)", snow_index, grid, workers
-        )
-    if "near_infrared_sentinel2@2021-03-14" not in built:
-        store.add_layer(
-            "near_infrared_sentinel2",
-            BANNER_SENTINEL_2 + "B08.tif",
-            date="2021-03-14",
-            resolution="native",
-            scale=SENTINEL_SCALE,
-            units="reflectance",
-            precision=0.0001,
-            colormap="greys",
-            label="Near-infrared (Sentinel-2)",
-            precise=False,
-            workers=workers,
-        )
-
-
-def _snow_index(
-    base: Grid,
-    green: tuple[str | Path, int],
-    shortwave_infrared: tuple[str | Path, int],
-    scale: float,
-    offset: float,
-) -> tuple[NDArray[np.float64], Grid]:
-    """Compute the snow index NDSI = (green - SWIR) / (green + SWIR) of reflectances, on the base at its "native" cells.
-
-    Snow is bright in green and dark in shortwave infrared, so NDSI above about 0.4 means snow. Cells whose green
-    reflectance isn't positive have no index. Each band is averaged onto the cells when they are coarser than the
-    band's own, and interpolated (bilinear) when finer.
-    """
-    rasters = [open_file(source, band=band) for source, band in (green, shortwave_infrared)]
-    try:
-        grid, _ = layer_grid(rasters[0], base, resolution="native")
-        reflectances = []
-        for raster in rasters:
-            # no data (0 in these files) becomes NaN
-            method, _ = choose_resampling("auto", kind_info("continuous"), source_cell(raster, grid.crs), grid.cell[0])
-            reflectances.append(MappedRaster(raster, grid, method)[:, :] * scale + offset)
-    finally:
-        for raster in rasters:
-            raster.close()
-    green_reflectance, infrared_reflectance = reflectances
-    # over deep snow the shortwave infrared can come out a little below 0 (the index is then just over 1): keep those
-    # cells, clipped to 1; only a green reflectance that isn't positive gives no index
-    measurable = (green_reflectance > 0) & (green_reflectance + infrared_reflectance > 0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = (green_reflectance - infrared_reflectance) / (green_reflectance + infrared_reflectance)
-    snow_index = np.where(measurable, np.clip(ratio, -1.0, 1.0), np.nan)
-    return snow_index, grid
-
-
-def _add_snow_index(
-    store: Store, key: str, day: str, label: str, values: NDArray[np.float64], grid: Grid, workers: int | None
-) -> None:
-    """Add a snow-index layer on its own grid (which already lines up with the base)."""
+    """Add the Sentinel-2 layer (if it isn't built yet): one file per band, each read over Banner only."""
+    if "sentinel2@2021-03-14" in built:
+        return
     store.add_layer(
-        key,
-        (values, grid),
-        date=day,
+        "sentinel2",
+        [f"{BANNER_SENTINEL_2}{file}.tif" for file in BANNER_SENTINEL_BANDS.values()],
+        kind="bands",
+        band_names=list(BANNER_SENTINEL_BANDS),
+        views=SATELLITE_VIEWS,
+        date="2021-03-14",
+        # "native": the cells nearest the first band's 10 m that fit the 3 m base, i.e. 9 m (the 20 m swir is
+        # interpolated onto them)
         resolution="native",
-        units="NDSI",
-        precision=0.001,
-        range=(-1.0, 1.0),
-        colormap="greys",
-        label=label,
-        precise=False,
+        scale=SENTINEL_SCALE,
+        units="reflectance",
+        precision=0.0001,
+        label="Sentinel-2",
         workers=workers,
     )
 
 
 def download_banner_data(cache: str | Path | None = None) -> Path:
-    """Download the Banner Summit bundle once (about 90 MB) and return its folder.
+    """Download the Banner Summit bundle once (about 105 MB) and return its folder.
 
     Files already there with the right SHA-256 checksum are kept, so this is quick after the first time. Each file
     is downloaded to a ``.part`` file and renamed only once its checksum matches.
@@ -929,7 +899,7 @@ def download_banner_data(cache: str | Path | None = None) -> Path:
 
     Examples
     --------
-    >>> folder = download_banner_data()  # about 90 MB the first time  # doctest: +SKIP
+    >>> folder = download_banner_data()  # about 105 MB the first time  # doctest: +SKIP
     """
     folder = (Path(cache) if cache is not None else cache_folder()) / BANNER_FOLDER
     folder.mkdir(parents=True, exist_ok=True)

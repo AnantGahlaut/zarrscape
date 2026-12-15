@@ -16,6 +16,7 @@ APPROVED_TABLE = {
     "fraction": ("mean", "bilinear", "average", "greens", 0.0001),
     "phase": ("phase-mean", "nearest", "phase-mean", "cyclic", 0.0001),
     "categorical": ("mode", "nearest", "mode", "categorical", 1.0),
+    "bands": ("mean", "bilinear", "average", "greys", None),  # PLAN D29
 }
 
 

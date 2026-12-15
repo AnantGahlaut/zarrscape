@@ -69,7 +69,7 @@ def bundle(tmp_path):
     green, infrared = reflectance_codes((SNOW, BARE), 0.0000275, -0.2, landsat_shape, snowy)
     deep = reflectance_codes((DEEP_SNOW, DEEP_SNOW), 0.0000275, -0.2, (6, 6), np.ones((6, 6), dtype=bool))
     green[8:14, 2:8], infrared[8:14, 2:8] = deep
-    landsat = np.stack([green, green, green, infrared, infrared])  # blue, green, red, NIR, SWIR (only 2 and 5 used)
+    landsat = np.stack([green, green, green, infrared, infrared])  # blue, green, red, nir, swir
     write(
         folder / "banner_summit_landsat8_2021-03-16_30m.tif",
         landsat,
@@ -78,28 +78,28 @@ def bundle(tmp_path):
         0,
     )
     near_infrared = np.full((ROWS, COLS), 120, dtype="uint8")
-    write(folder / "banner_summit_naip_2021_nir_3m.tif", near_infrared, "EPSG:26911", from_origin(*CORNER, 3, 3))
-    write(
-        folder / "banner_summit_naip_2021_rgb_3m.tif",
-        np.full((3, ROWS, COLS), 90, dtype="uint8"),
-        "EPSG:26911",
-        from_origin(*CORNER, 3, 3),
-    )
+    write(folder / "banner_summit_naip_2021_nir_3m.tif", near_infrared, "EPSG:26911", from_origin(*CORNER, 3, 3), 0)
+    colour = np.stack([np.full((ROWS, COLS), value, dtype="uint8") for value in (90, 80, 70)])  # red, green, blue
+    write(folder / "banner_summit_naip_2021_rgb_3m.tif", colour, "EPSG:26911", from_origin(*CORNER, 3, 3))
     return folder
 
 
 @pytest.fixture
 def sentinel(tmp_path, file_server, monkeypatch):
-    """A fake Sentinel-2 scene served over HTTP like the public archive (10 m, codes = reflectance x 10,000)."""
+    """A fake Sentinel-2 scene served over HTTP like the public archive: a file per band, codes = reflectance x 10,000.
+
+    Blue, green, red and nir are 10 m; swir is 20 m, as in the real archive.
+    """
     folder = tmp_path / "sentinel"
     folder.mkdir()
-    shape = (70, 76)
-    snowy = np.arange(shape[1])[np.newaxis, :].repeat(shape[0], axis=0) < 38
-    green, infrared = reflectance_codes((SNOW, BARE), 0.0001, 0.0, shape, snowy)
-    transform = from_origin(CORNER[0] - 50, CORNER[1] + 50, 10, 10)
-    write(folder / "B03.tif", green, "EPSG:32611", transform, 0)
-    write(folder / "B11.tif", infrared, "EPSG:32611", transform, 0)
-    write(folder / "B08.tif", np.full(shape, 3500, dtype="uint16"), "EPSG:32611", transform, 0)
+    for cell, names in ((10, ("B02", "B03", "B04", "B08")), (20, ("B11",))):
+        shape = (700 // cell, 760 // cell)
+        snowy = np.arange(shape[1])[np.newaxis, :].repeat(shape[0], axis=0) < shape[1] // 2
+        green, infrared = reflectance_codes((SNOW, BARE), 0.0001, 0.0, shape, snowy)
+        transform = from_origin(CORNER[0] - 50, CORNER[1] + 50, cell, cell)
+        codes = {"B02": green, "B03": green, "B04": green, "B08": np.full(shape, 3500, dtype="uint16"), "B11": infrared}
+        for name in names:
+            write(folder / f"{name}.tif", codes[name], "EPSG:32611", transform, 0)
     monkeypatch.setattr(examples, "BANNER_SENTINEL_2", file_server(folder) + "/")
     return folder
 
@@ -110,10 +110,9 @@ def test_banner_is_built_from_the_bundle_with_every_layer(bundle, sentinel, tmp_
     assert [layer["key"] for layer in store.layers] == [
         "base",
         "snow_depth@2021-03-15",
-        "snow_index_landsat8@2021-03-16",
-        "near_infrared_naip",
-        "snow_index_sentinel2@2021-03-14",
-        "near_infrared_sentinel2@2021-03-14",
+        "landsat8@2021-03-16",
+        "naip",
+        "sentinel2@2021-03-14",
     ]
     assert store.grid.crs.to_epsg() == 6340 and store.grid.cell == (3.0, 3.0)
     assert store.read("base")[10, 20] == pytest.approx(2000.0 + 0.5 * 10 + 0.3 * 20)  # decimetres became metres
@@ -121,17 +120,33 @@ def test_banner_is_built_from_the_bundle_with_every_layer(bundle, sentinel, tmp_
     assert depth[50, 50] == pytest.approx(1.2) and np.isnan(depth[0, 0])
     layers = {layer["key"]: layer for layer in store.layers}
     assert [level["cell"] for level in layers["snow_depth@2021-03-15"]["levels"]] == BANNER_SNOW_LEVELS
-    assert layers["snow_index_landsat8@2021-03-16"]["levels"][0]["cell"] == 30.0
-    assert layers["snow_index_sentinel2@2021-03-14"]["levels"][0]["cell"] == 9.0
-    landsat = store.read("snow_index_landsat8@2021-03-16")
-    assert np.nanmin(landsat) == pytest.approx(-0.333, abs=0.002)
-    assert landsat[2, 1] == pytest.approx(0.846, abs=0.002)
-    # deep snow whose infrared reflectance came out just below 0 is still snow (index 1), not a hole
-    assert landsat[8, 2] == pytest.approx(1.0)
-    sentinel_index = store.read("snow_index_sentinel2@2021-03-14")
-    assert sentinel_index[5, 5] == pytest.approx(0.846, abs=0.002)
-    assert store.read("near_infrared_sentinel2@2021-03-14")[5, 5] == pytest.approx(0.35, abs=1e-4)
-    assert store.read("near_infrared_naip")[5, 5] == pytest.approx(120.0)
+    assert layers["landsat8@2021-03-16"]["levels"][0]["cell"] == 30.0
+    assert layers["sentinel2@2021-03-14"]["levels"][0]["cell"] == 9.0
+    for key in ("landsat8@2021-03-16", "sentinel2@2021-03-14"):
+        assert [band["name"] for band in layers[key]["bands"]] == ["blue", "green", "red", "nir", "swir"]
+        assert layers[key]["views"] == {
+            "true colour": {"type": "rgb", "bands": ["red", "green", "blue"]},
+            "false colour": {"type": "rgb", "bands": ["swir", "nir", "red"]},
+            "snow index": {"type": "normalized_difference", "bands": ["green", "swir"]},
+        }
+    # Landsat is stored as reflectance; the viewer computes the snow index from green and swir
+    landsat = store.read("landsat8@2021-03-16")
+    assert landsat.shape[0] == 5
+    green, infrared = landsat[1], landsat[4]
+    assert green[2, 1] == pytest.approx(SNOW[0], abs=1e-4) and infrared[2, 1] == pytest.approx(SNOW[1], abs=1e-4)
+    snow_index = (green - infrared) / (green + infrared)
+    assert np.nanmin(snow_index) == pytest.approx(-0.333, abs=0.002)
+    assert snow_index[2, 1] == pytest.approx(0.846, abs=0.002)
+    # deep snow whose infrared reflectance came out just below 0 keeps that value (the viewer clips the index)
+    assert infrared[8, 2] == pytest.approx(DEEP_SNOW[1], abs=1e-4)
+    sentinel_bands = store.read("sentinel2@2021-03-14")
+    assert sentinel_bands[1, 5, 5] == pytest.approx(SNOW[0], abs=1e-4)  # 10 m green
+    assert sentinel_bands[4, 5, 5] == pytest.approx(SNOW[1], abs=1e-4)  # 20 m swir, on the same 9 m cells
+    assert store.read("sentinel2@2021-03-14", band="nir")[5, 5] == pytest.approx(0.35, abs=1e-4)
+    naip = store.read("naip")
+    assert [band["name"] for band in layers["naip"]["bands"]] == ["red", "green", "blue", "nir"]
+    assert naip[:, 5, 5] == pytest.approx([90.0, 80.0, 70.0, 120.0])
+    assert set(layers["naip"]["views"]) == {"true colour", "colour infrared"}
     assert {layer["precise"] is None for layer in store.layers} == {True}
 
 
@@ -190,7 +205,9 @@ def test_the_real_banner_summit_builds_from_the_internet(tmp_path):
     store = banner_summit(tmp_path / "banner.zarr")
     assert store.validate() == []
     assert store.grid.shape == (5515, 5059)
-    snow_index = store.read("snow_index_sentinel2@2021-03-14")
+    green = store.read("sentinel2@2021-03-14", band="green")
+    infrared = store.read("sentinel2@2021-03-14", band="swir")
+    snow_index = (green - infrared) / (green + infrared)
     assert np.mean(snow_index[~np.isnan(snow_index)] > 0.4) > 0.9  # mid-March: snow almost everywhere
 
 
@@ -213,7 +230,7 @@ def test_a_banner_build_stopped_part_way_is_finished_by_running_it_again(bundle,
     assert len(Store.open(tmp_path / "banner.zarr").layers) == 4
     monkeypatch.setattr(examples, "_add_sentinel", original)
     store = banner_summit(tmp_path / "banner.zarr", data_folder=bundle)
-    assert len(store.layers) == 6 and store.validate() == []
+    assert len(store.layers) == 5 and store.validate() == []
     other = Store.create(tmp_path / "other.zarr", bundle / "banner_summit_dem_3m_dm.tif", title="Somewhere else")
     with pytest.raises(ValueError, match="already exists"):
         banner_summit(other.path, data_folder=bundle, sentinel=False)

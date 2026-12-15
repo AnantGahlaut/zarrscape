@@ -323,21 +323,21 @@ def pack(values: ArrayLike, scale: float, offset: float) -> NDArray[np.int16]:
     numbers = np.asarray(values, dtype=np.float64)
     if np.isinf(numbers).any():
         raise ValueError("values contain infinity; use NaN for no data")
-    has_data = ~np.isnan(numbers)
-    codes = np.full(numbers.shape, NO_DATA, dtype=np.int16)
-    if not has_data.any():
-        return codes
-    rounded = np.round((numbers[has_data] - offset) / scale)
+    no_data = np.isnan(numbers)
+    if no_data.all():
+        return np.full(numbers.shape, NO_DATA, dtype=np.int16)
+    # one working copy, changed in place (NaN stays NaN and never counts as outside)
+    rounded = np.subtract(numbers, offset, out=np.empty_like(numbers))  # an array even for a single value
+    rounded /= scale
+    np.round(rounded, out=rounded)
     outside = (rounded < MIN_STORED) | (rounded > MAX_STORED)
     if outside.any():
-        smallest_value = float(numbers[has_data].min())
-        largest_value = float(numbers[has_data].max())
         raise ValueError(
             f"{int(outside.sum())} values don't fit int16 with scale={scale} and offset={offset} "
-            f"(data from {smallest_value} to {largest_value}); choose a larger step"
+            f"(data from {float(np.nanmin(numbers))} to {float(np.nanmax(numbers))}); choose a larger step"
         )
-    codes[has_data] = rounded.astype(np.int16)
-    return codes
+    rounded[no_data] = NO_DATA
+    return rounded.astype(np.int16)
 
 
 def unpack(codes: ArrayLike, scale: float, offset: float) -> NDArray[np.float64]:

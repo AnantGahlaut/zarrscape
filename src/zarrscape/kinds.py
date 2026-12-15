@@ -63,6 +63,8 @@ KINDS: dict[str, KindInfo] = {
     # wrapped phase is never interpolated across the +-pi jump: nearest going finer, circular mean going coarser
     "phase": KindInfo("phase", "phase-mean", "nearest", "phase-mean", "cyclic", "rad", 0.0001, (-math.pi, math.pi)),
     "categorical": KindInfo("categorical", "mode", "nearest", "mode", "categorical", None, 1.0, None),
+    # several bands (e.g. a satellite image), shown one at a time, as RGB or as a normalised difference (PLAN D29)
+    "bands": KindInfo("bands", "mean", "bilinear", "average", "greys", None, None, None),
 }
 
 

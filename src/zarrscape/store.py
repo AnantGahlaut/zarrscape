@@ -24,7 +24,9 @@ import re
 import shutil
 import sys
 import threading
+import uuid
 import warnings
+import zlib
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -32,6 +34,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+import google_crc32c
 import numpy as np
 import zarr
 from numpy.typing import NDArray
@@ -42,14 +45,17 @@ from zarrscape.grid import Grid
 from zarrscape.kinds import KindInfo, kind_info, pick_scale
 from zarrscape.pyramid import COARSEN_METHODS, NO_DATA, TILE_SIZE, coarsen, level_shapes, pack, stats, unpack
 from zarrscape.readers import (
+    BandStack,
     MappedRaster,
     Raster,
     array_raster,
     choose_resampling,
     height_factor,
+    open_bands,
     open_raster,
     source_cell,
 )
+from zarrscape.readers import band_names as name_bands
 from zarrscape.readers import base_grid as choose_base_grid
 from zarrscape.readers import layer_grid as choose_layer_grid
 
@@ -59,9 +65,11 @@ BUILD_FOLDER = "_build"  # unfinished layer builds: progress, settings and tempo
 REBUILD_FOLDER = "_rebuild"  # a layer being rebuilt is written here, then swapped in when finished
 # the add_layer choices a recipe keeps, and the extra ones of Store.create
 LAYER_CHOICES = (
-    "kind", "resolution", "resampling", "coarsen", "levels", "classes", "colormap", "range", "date", "band", "nodata",
-    "units", "vertical_units", "scale", "offset", "precision", "precise", "label",
+    "kind", "resolution", "resampling", "coarsen", "levels", "classes", "colormap", "range", "date", "band", "bands",
+    "band_names", "views", "nodata", "units", "vertical_units", "scale", "offset", "precision", "precise", "label",
 )  # fmt: skip
+VIEW_TYPES = {1: "band", 2: "normalized_difference", 3: "rgb"}  # a band layer's views, by how many bands they use
+LAYER_DEFAULTS = {"bands": "all", "band_names": None, "views": None}  # for recipes saved before band layers
 BASE_CHOICES = (
     "base_kind", "crs", "resolution", "bounds", "bounds_crs", "resampling", "band", "nodata", "units",
     "vertical_units", "scale", "offset", "precision", "precise", "label",
@@ -70,6 +78,7 @@ BASE_KEY = "base"
 SAMPLE_SIZE = 1_000_000  # cells sampled for the colour statistics (min and max are exact)
 PIECE_SIZE = 4096  # a worker reads, packs and writes this many cells per side at a time
 BYTES_PER_PIECE_CELL = 40  # a worker's peak memory per cell of its piece (measured: about 32 bytes)
+EMPTY_TILE = 2**64 - 1  # a sharding-index entry for a tile that isn't stored
 PART_SOURCE_CELLS = 16_777_216  # explicit levels read level 0 in parts of at most this many cells
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -152,7 +161,7 @@ class Store:
         title: str | None = None,
         overwrite: bool = False,
         tiles_per_shard: int = 64,
-        compression_level: int = 6,
+        compression_level: int = 1,
         precision: float | str = "auto",
         precise: bool = True,
         transform: ValuesFunction | None = None,
@@ -202,9 +211,12 @@ class Store:
             Replace an existing zarrscape store (or an empty folder) at ``path``; otherwise that is an error. Any
             other folder is never deleted.
         tiles_per_shard : int, default 64
-            Tiles per shard side (a power of two): 64 gives 16,384-cell shards. Smaller shards mean more files.
-        compression_level : int, default 6
-            gzip level, 1 (fast, larger) to 9 (slow, smaller).
+            The most tiles per shard side (a power of two): 64 gives shards of up to 16,384 cells a side. Each array
+            uses the largest size up to this that still gives it at least 16 shards, so small arrays are written by
+            many workers at once (PLAN D30); smaller shards mean more files.
+        compression_level : int, default 1
+            gzip level, 1 (fast, larger) to 9 (slow, smaller). Level 1 compresses about 5 x faster than 6 and its
+            files are only 1-3 % bigger (PLAN D31).
 
         Returns
         -------
@@ -299,7 +311,7 @@ class Store:
             store._add(
                 BASE_KEY,
                 mapped,
-                raster=raster,
+                rasters=[raster],
                 kind=base_kind,
                 date=None,
                 coarsen_method="auto",
@@ -408,13 +420,16 @@ class Store:
         range: tuple[float, float] | None = None,  # the plan's name for it, though it hides Python's range here
         date: str | None = None,
         band: int = 1,
+        bands: Any = "all",
+        band_names: list[str] | None = None,
+        views: dict[str, Any] | None = None,
         nodata: Any = "file",
         units: str | None = "file",
         vertical_units: str = "file",
         scale: float = 1.0,
         offset: float = 0.0,
         precision: float | str = "auto",
-        precise: bool = True,
+        precise: bool | None = None,
         transform: ValuesFunction | None = None,
         label: str | None = None,
         workers: int | None = None,
@@ -434,9 +449,11 @@ class Store:
             CRS (NumPy, or a ``zarr.Array`` without one) must already be on the base grid. Everything is read block
             by block.
         kind : str, default "continuous"
-            terrain, continuous, difference, coherence, fraction, phase or categorical; it sets the defaults. Phase
-            values outside -pi to pi are wrapped into that range (the same angles). Categorical values must be
-            whole numbers.
+            terrain, continuous, difference, coherence, fraction, phase, categorical or bands; it sets the defaults.
+            Phase values outside -pi to pi are wrapped into that range (the same angles). Categorical values must be
+            whole numbers. "bands" keeps several bands (PLAN D29): its ``source`` is a multi-band file or URL, a 3D
+            DataArray, or a list of single-band sources (paths, URLs, ``(path, band)``, ``(array, Grid)``); each band
+            gets its own int16 step and statistics.
         resolution : default "base"
             The layer's cell size: "base"; "native" (the base's multiple or fraction nearest the source's own);
             metres (the base's cell times or divided by a whole number); ``"2x"`` or ``"1/4"`` of the base.
@@ -460,7 +477,15 @@ class Store:
         date : str, optional
             ``YYYY-MM-DD``.
         band : int, default 1
-            Which band of a multi-band file.
+            Which band of a multi-band file (one-band kinds).
+        bands : default "all"
+            kind "bands": the bands of a multi-band file to keep, counted from 1, e.g. ``[4, 3, 2]``.
+        band_names : list of str, optional
+            kind "bands": a name per band; default: the file's band descriptions or file names, else "band 1", ...
+        views : dict, optional
+            kind "bands": ways to show it, ``{name: [band names]}``: 1 name = that band with a colour scale; 2 = the
+            normalised difference (a - b) / (a + b), e.g. a snow index; 3 = red, green and blue. Default: "true
+            colour" when bands are named red, green and blue.
         nodata : default "file"
             The value meaning "no data": "file" (the source's own), a number, or None (none). For integer values it
             must be a whole number their type can hold. NaN always means no data.
@@ -472,9 +497,10 @@ class Store:
             ``value = source value * scale + offset``, applied after the height unit and before ``transform``.
         precision : float or "auto"
             The int16 step for the display tiles (``zarrscape.kinds.pick_scale``).
-        precise : bool, default True
+        precise : bool, optional
             Keep a full-precision copy of level 0 (PLAN D14): the source's own values and type when nothing changes
-            them (an exact copy, or a method that keeps source values), else floats.
+            them (an exact copy, or a method that keeps source values), else floats. Default: yes, except for band
+            layers (PLAN D29).
         transform : callable, optional
             A function applied to every block of values (after ``scale`` and ``offset``); it isn't saved with the
             store, so a rebuild needs it again.
@@ -509,6 +535,9 @@ class Store:
             range=range,
             date=date,
             band=band,
+            bands=bands,
+            band_names=band_names,
+            views=views,
             nodata=nodata,
             units=units,
             vertical_units=vertical_units,
@@ -538,13 +567,16 @@ class Store:
         range: tuple[float, float] | None,
         date: str | None,
         band: int,
+        bands: Any,
+        band_names: list[str] | None,
+        views: dict[str, Any] | None,
         nodata: Any,
         units: str | None,
         vertical_units: str,
         scale: float,
         offset: float,
         precision: float | str,
-        precise: bool,
+        precise: bool | None,
         transform: ValuesFunction | None,
         label: str | None,
         workers: int | None,
@@ -552,15 +584,30 @@ class Store:
         replacing: bool,
     ) -> None:
         """Open a layer's source, map it onto its grid and build it (see :meth:`add_layer`)."""
-        raster = open_raster(source, band=band)
-        if raster is None:
-            raster = array_raster(_plain_array(source, self._grid), self._grid)
+        is_band_layer = kind == "bands"
+        if not is_band_layer and (bands != "all" or band_names is not None or views is not None):
+            raise ValueError("bands, band_names and views are for band layers (kind='bands')")
+        rasters = _open_layer_source(source, kind=kind, band=band, bands=bands, grid=self._grid)
         try:
-            _set_nodata(raster, nodata)
+            for raster in rasters:
+                _set_nodata(raster, nodata)
             info = kind_info(kind)
-            grid, resolution_note = choose_layer_grid(raster, self._grid, resolution=resolution)
-            method, resampling_note = choose_resampling(
-                resampling, info, source_cell(raster, self._grid.crs), grid.cell[0]
+            grid, resolution_note = choose_layer_grid(rasters[0], self._grid, resolution=resolution)
+            methods = []
+            resampling_notes = []
+            for raster in rasters:
+                method, note = choose_resampling(resampling, info, source_cell(raster, self._grid.crs), grid.cell[0])
+                methods.append(method)
+                resampling_notes.append(note)
+            names = name_bands(rasters, band_names) if is_band_layer else None
+            chosen_views = _views(views, names) if names is not None else None
+            values: MappedRaster | BandStack = (
+                BandStack(rasters, grid, methods) if is_band_layer else MappedRaster(rasters[0], grid, methods[0])
+            )
+            resampling_note = (
+                resampling_notes[0]
+                if len(set(resampling_notes)) == 1
+                else "; ".join(f"{name}: {note}" for name, note in zip(names or [], resampling_notes, strict=True))
             )
             _check_numbers(scale, offset)
             arguments = {
@@ -577,6 +624,9 @@ class Store:
                 "range": None if range is None else [float(range[0]), float(range[1])],
                 "date": date,
                 "band": band,
+                "bands": bands if isinstance(bands, str) else [int(number) for number in bands],
+                "band_names": None if band_names is None else [str(name) for name in band_names],
+                "views": None if views is None else {str(view): _view_bands(chosen) for view, chosen in views.items()},
                 "nodata": _nodata_choice(nodata),
                 "units": units,
                 "vertical_units": vertical_units,
@@ -590,8 +640,8 @@ class Store:
             _check_saveable(arguments)
             self._add(
                 key,
-                MappedRaster(raster, grid, method),
-                raster=raster,
+                values,
+                rasters=rasters,
                 kind=kind,
                 date=date,
                 coarsen_method=coarsen,
@@ -604,7 +654,7 @@ class Store:
                 scale=scale,
                 offset=offset,
                 precision=precision,
-                precise=precise,
+                precise=(not is_band_layer) if precise is None else precise,
                 transform=transform,
                 label=label,
                 workers=workers,
@@ -613,16 +663,19 @@ class Store:
                 notes={"resolution": resolution_note, "resampling": resampling_note},
                 arguments=arguments,
                 replacing=replacing,
+                band_names=names,
+                views=chosen_views,
             )
         finally:
-            raster.close()
+            for raster in rasters:
+                raster.close()
 
     def _add(
         self,
         name: str,
-        values: MappedRaster,
+        values: MappedRaster | BandStack,
         *,
-        raster: Raster,
+        rasters: list[Raster],
         kind: str,
         date: str | None,
         coarsen_method: str,
@@ -644,6 +697,8 @@ class Store:
         notes: dict[str, Any],
         arguments: dict[str, Any],
         replacing: bool = False,
+        band_names: list[str] | None = None,
+        views: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Build one layer (the base or any other) from a mapped source and list it in the description.
 
@@ -671,11 +726,11 @@ class Store:
         _check_inside(layer_grid, self._grid)
         level_cells = _level_cells(levels, layer_grid.cell[0])
         if kind == "terrain":
-            metres_per_unit, height_note = height_factor(raster, vertical_units)
+            metres_per_unit, height_note = height_factor(rasters[0], vertical_units)
             layer_units: str | None = "m"
         else:
             metres_per_unit, height_note = 1.0, None
-            layer_units = raster.units if units == "file" else units
+            layer_units = rasters[0].units if units == "file" else units
         layer_units = layer_units or info.units
         total_scale = metres_per_unit * scale
         block_nodata = values.nodata
@@ -692,11 +747,17 @@ class Store:
             precise_dtype = np.dtype("float64")
 
         def prepare(block: NDArray[Any]) -> NDArray[np.float64]:
-            """Turn source values into layer values: no data to NaN, then metres, scale, offset and the transform."""
-            numbers = np.asarray(block, dtype=np.float64)
+            """Turn source values into layer values: no data to NaN, then metres, scale, offset and the transform.
+
+            Works on one float64 copy of the block, in place, skipping steps that change nothing (x 1, + 0).
+            """
+            numbers = np.array(block, dtype=np.float64)  # always a copy: the source block itself stays as it was
             if block_nodata is not None:
-                numbers = np.where(numbers == block_nodata, np.nan, numbers)
-            numbers = numbers * total_scale + offset
+                numbers[block == block_nodata] = np.nan
+            if total_scale != 1.0:
+                numbers *= total_scale
+            if offset != 0.0:
+                numbers += offset
             if transform is not None:
                 numbers = np.asarray(transform(numbers), dtype=np.float64)
                 if numbers.shape != block.shape:
@@ -710,16 +771,16 @@ class Store:
 
         # what decides the layer's values (a resumed build must match it)
         recipe = {
-            "source": raster.name,
-            "source_file": raster.identity,
-            "band": arguments["band"],
+            "source": rasters[0].name if len(rasters) == 1 else [raster.name for raster in rasters],
+            "source_file": rasters[0].identity if len(rasters) == 1 else [raster.identity for raster in rasters],
+            "band": arguments["band"] if len(rasters) == 1 else [raster.band for raster in rasters],
             **notes,
             "kind": kind,
             "coarsen": method,
             "levels": "auto" if level_cells is None else level_cells,
             "cell": layer_grid.cell[0],
             "precision": precision,
-            "nodata": raster.nodata,
+            "nodata": rasters[0].nodata if len(rasters) == 1 else [raster.nodata for raster in rasters],
             "vertical_units": height_note,
             "scale": scale,
             "offset": offset,
@@ -740,6 +801,7 @@ class Store:
             recipe=recipe,
             workers=workers,
             restart_hint=restart_hint,
+            band_names=band_names,
             folder=f"{REBUILD_FOLDER}/{key}" if replacing else None,
         )
         layer = builder.build(resume=resume)
@@ -756,8 +818,16 @@ class Store:
             }
         )
         layer["colormap"] = colormap or info.colormap
-        layer["classes"] = _class_list(classes, builder.class_values, raster.classes) if kind == "categorical" else None
-        layer["range"] = list(colour_range) if colour_range is not None else _default_range(info, layer["stats"])
+        layer["classes"] = (
+            _class_list(classes, builder.class_values, rasters[0].classes) if kind == "categorical" else None
+        )
+        if band_names is None:
+            layer["range"] = list(colour_range) if colour_range is not None else _default_range(info, layer["stats"])
+        else:
+            # each band's own colour range (its brightness stretch in RGB views); the layer as a whole has none
+            for band in layer["bands"]:
+                band["range"] = list(colour_range) if colour_range is not None else _default_range(info, band["stats"])
+            layer.update({"scale_factor": None, "add_offset": None, "stats": None, "range": None, "views": views})
         if replacing:
             self._swap_in(layer)
             return
@@ -837,7 +907,7 @@ class Store:
             raise TypeError(f"rebuild_layer has no choice {', '.join(unknown)}; see add_layer for the choices")
         if "date" in changes and changes["date"] != layer["date"]:
             raise ValueError("a rebuild keeps the layer's date; add a new layer for another date")
-        source = changes.pop("source", arguments["source"])
+        source = changes.pop("source", _saved_source(arguments["source"]))
         transform = changes.pop("transform", None)
         _check_rebuildable(key, source, arguments["transform"], transform)
         choices = _layer_choices(arguments)
@@ -941,7 +1011,7 @@ class Store:
             arguments = layer["recipe"]["arguments"]
             new_store._add_layer(
                 layer["name"],
-                sources.get(layer["key"], arguments["source"]),
+                sources.get(layer["key"], _saved_source(arguments["source"])),
                 transform=transforms.get(layer["key"]),
                 workers=workers,
                 resume=True,
@@ -995,16 +1065,17 @@ class Store:
         for layer in self._description["layers"][1:]:
             key = layer["key"]
             choices = layer_choices[key]
-            source = sources.get(key, layer["recipe"]["arguments"]["source"])
+            source = sources.get(key, _saved_source(layer["recipe"]["arguments"]["source"]))
             try:
-                raster = open_raster(source, band=choices["band"])
-                if raster is None:
-                    raster = array_raster(_plain_array(source, new_base), new_base)
+                rasters = _open_layer_source(
+                    source, kind=choices["kind"], band=choices["band"], bands=choices["bands"], grid=new_base
+                )
                 try:
-                    grid, _ = choose_layer_grid(raster, new_base, resolution=choices["resolution"])
+                    grid, _ = choose_layer_grid(rasters[0], new_base, resolution=choices["resolution"])
                     _level_cells(choices["levels"], grid.cell[0])
                 finally:
-                    raster.close()
+                    for raster in rasters:
+                        raster.close()
             except ValueError as error:
                 problems.append(f"{key!r}: {error}")
         if problems:
@@ -1059,6 +1130,7 @@ class Store:
         level: int = 0,
         window: tuple[slice, slice] | None = None,
         precise: bool = False,
+        band: str | int | None = None,
     ) -> NDArray[Any]:
         """Read a layer's values.
 
@@ -1072,31 +1144,71 @@ class Store:
             Rows and columns to read; default: all.
         precise : bool, default False
             Read the full-precision copy (level 0 only; its own dtype, e.g. float64) instead of the display tiles.
+        band : str or int, optional
+            A band layer's band, by name or number (counted from 0); default: every band.
 
         Returns
         -------
         numpy.ndarray
-            Display tiles as float64 with NaN for no data; the precise copy in its own dtype.
+            Display tiles as float64 with NaN for no data; the precise copy in its own dtype. A band layer read without
+            ``band`` gives (band, rows, cols).
 
         Raises
         ------
         ValueError
-            For a level that doesn't exist, or ``precise`` on a layer without a precise copy or with ``level`` > 0.
+            For a level that doesn't exist, ``precise`` on a layer without a precise copy or with ``level`` > 0, or a
+            band the layer doesn't have (or ``band`` on a one-band layer).
         """
         layer = self._layer(key)
         rows, cols = window if window is not None else (slice(None), slice(None))
+        band_numbers = self._band_numbers(layer, band)
         if precise:
             if layer["precise"] is None:
                 raise ValueError(f"layer {key!r} has no precise copy (it was added with precise=False)")
             if level != 0:
                 raise ValueError("the precise copy is level 0 only")
             precise_array = zarr.open_array(self._path / layer["precise"]["path"], mode="r")
-            exact: NDArray[Any] = np.asarray(precise_array[rows, cols])
+            if band_numbers is None:
+                exact: NDArray[Any] = np.asarray(precise_array[rows, cols])
+            else:
+                exact = np.stack([np.asarray(precise_array[number, rows, cols]) for number in band_numbers])
+                exact = exact[0] if band is not None else exact
             return exact
         if not 0 <= level < len(layer["levels"]):
             raise ValueError(f"layer {key!r} has levels 0 to {len(layer['levels']) - 1}, not {level}")
         level_array = zarr.open_array(self._path / layer["levels"][level]["path"], mode="r")
-        return unpack(np.asarray(level_array[rows, cols]), layer["scale_factor"], layer["add_offset"])
+        if band_numbers is None:
+            return unpack(np.asarray(level_array[rows, cols]), layer["scale_factor"], layer["add_offset"])
+        values = np.stack(
+            [
+                unpack(
+                    np.asarray(level_array[number, rows, cols]),
+                    layer["bands"][number]["scale_factor"],
+                    layer["bands"][number]["add_offset"],
+                )
+                for number in band_numbers
+            ]
+        )
+        return values[0] if band is not None else values
+
+    @staticmethod
+    def _band_numbers(layer: dict[str, Any], band: str | int | None) -> list[int] | None:
+        """Pick the bands a read wants: None for a one-band layer, else band numbers (all bands without ``band``)."""
+        bands = layer.get("bands")
+        if not bands:
+            if band is not None:
+                raise ValueError(f"layer {layer['key']!r} has one band; band= is for band layers")
+            return None
+        names = [entry["name"] for entry in bands]
+        if band is None:
+            return list(range(len(names)))
+        if isinstance(band, str):
+            if band not in names:
+                raise ValueError(f"layer {layer['key']!r} has no band {band!r}; its bands are {names}")
+            return [names.index(band)]
+        if isinstance(band, bool) or not 0 <= band < len(names):
+            raise ValueError(f"layer {layer['key']!r} has bands 0 to {len(names) - 1}, not {band!r}")
+        return [int(band)]
 
     def validate(self) -> list[str]:
         """Check the store; returns the problems found (an empty list = valid).
@@ -1136,11 +1248,12 @@ class Store:
         listed = [(level["cell"], level["shape"]) for level in layer["levels"]]
         if listed != expected:
             problems.append(f"layer {key!r}: levels (cell, shape) listed as {listed}, but its grid gives {expected}")
+        bands = len(layer["bands"]) if layer.get("bands") else None
         arrays = [(f"level {number}", level, "int16") for number, level in enumerate(layer["levels"])]
         if layer["precise"] is not None:
             arrays.append(("precise copy", layer["precise"], layer["precise"]["dtype"]))
         for name, entry, dtype in arrays:
-            problem = self._array_problem(entry, dtype)
+            problem = self._array_problem(entry, dtype, bands)
             if problem is not None:
                 problems.append(f"layer {key!r} {name}: {problem}")
         if not self._grid.aligned(layer_grid):
@@ -1152,18 +1265,25 @@ class Store:
                 problems.append(f"layer {key!r}: {error}")
         return problems
 
-    def _array_problem(self, entry: dict[str, Any], dtype: str) -> str | None:
-        """Check one listed array: it opens, has the listed shape and type, and a sample of its shards reads."""
+    def _array_problem(self, entry: dict[str, Any], dtype: str, bands: int | None) -> str | None:
+        """Check one listed array: it opens, has the listed shape, type and shard size, and a sample of shards reads.
+
+        A band layer's arrays have the band count before the listed (rows, cols).
+        """
         try:
             array = zarr.open_array(self._path / entry["path"], mode="r")
         except Exception as error:  # any failure to open is a problem to report
             return f"can't be opened ({error})"
-        if list(array.shape) != entry["shape"]:
-            return f"shape {list(array.shape)}, listed as {entry['shape']}"
+        expected_shape = entry["shape"] if bands is None else [bands, *entry["shape"]]
+        if list(array.shape) != expected_shape:
+            return f"shape {list(array.shape)}, listed as {expected_shape}"
         if array.dtype != np.dtype(dtype):
             return f"type {array.dtype}, not {dtype}"
+        shard_tiles = (array.shards or array.chunks)[-1] // TILE_SIZE
+        if shard_tiles != entry.get("tiles_per_shard", self._description["tiles_per_shard"]):
+            return f"{shard_tiles} tiles per shard, listed as {entry.get('tiles_per_shard')}"
         try:
-            _read_sample_of_shards(array, self._description["tiles_per_shard"])
+            _read_sample_of_shards(array)
         except Exception as error:  # a damaged shard can fail in many ways
             return f"a shard can't be read ({error})"
         return None
@@ -1192,10 +1312,15 @@ class Store:
             cells = [level["cell"] for level in layer["levels"]]
             cell_text = f"{cells[0]:g} to {cells[-1]:g}" if len(cells) > 1 else f"{cells[0]:g}"
             precise_text = layer["precise"]["dtype"] if layer["precise"] else "-"
+            step_text = f"{layer['scale_factor']:g}" if layer.get("scale_factor") is not None else "per band"
             lines.append(
-                f"{layer['key']:<28} {layer['kind']:<12} {cell_text:<22} {len(cells):>6} "
-                f"{layer['scale_factor']:>10g} {precise_text:>9}"
+                f"{layer['key']:<28} {layer['kind']:<12} {cell_text:<22} {len(cells):>6} {step_text:>10} "
+                f"{precise_text:>9}"
             )
+            if layer.get("bands"):
+                lines.append(f"{'':<4}bands: {', '.join(entry['name'] for entry in layer['bands'])}")
+                for view, chosen in (layer.get("views") or {}).items():
+                    lines.append(f"{'':<4}view {view!r}: {chosen['type']} of {', '.join(chosen['bands'])}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ the description file
@@ -1219,18 +1344,130 @@ class Store:
 
 @dataclass
 class _PieceScan:
-    """What the scan found in one piece of a layer."""
+    """What the scan found in one band of one piece of a layer."""
 
     lowest: float
     highest: float
     valid_cells: int
     sample: NDArray[np.float64]
     classes: set[float]
-    fingerprint: str = ""  # a hash of the piece's values, so a resumed build notices any changed value
+
+    @classmethod
+    def empty(cls) -> "_PieceScan":
+        """Make the scan of a piece (or band) without any data."""
+        return cls(math.inf, -math.inf, 0, np.array([], dtype=np.float64), set())
+
+
+class _ShardFile:
+    """One shard file being written by one worker: tiles appended as they are made, the index added at the end.
+
+    The bytes are exactly what Zarr's sharding codec writes (each tile's raw little-endian values, gzip'd; then
+    (offset, nbytes) as uint64 per tile in C order and the index's crc32c), so any Zarr reader reads it. The file is
+    written under a temporary name and renamed into place only when complete: a crash never leaves a shard that looks
+    finished. Compressing here, in the worker, lets every core work at once.
+    """
+
+    def __init__(self, path: Path, tiles_per_shard: int, compression_level: int) -> None:
+        """Start writing the shard that will live at ``path``."""
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.partial")
+        self.file = self.temporary.open("wb")
+        self.index = np.full((tiles_per_shard, tiles_per_shard, 2), EMPTY_TILE, dtype="<u8")
+        self.position = 0
+        self.compression_level = compression_level
+
+    def add(self, tile_row: int, tile_col: int, tile: NDArray[Any]) -> None:
+        """Compress and append one full 256 x 256 tile (its place in the shard: row and column of tiles)."""
+        compressor = zlib.compressobj(self.compression_level, zlib.DEFLATED, 31)  # 31: the gzip format
+        raw = np.ascontiguousarray(tile, dtype=tile.dtype.newbyteorder("<")).tobytes()
+        encoded = compressor.compress(raw) + compressor.flush()
+        self.file.write(encoded)
+        self.index[tile_row, tile_col] = (self.position, len(encoded))
+        self.position += len(encoded)
+
+    def finish(self) -> None:
+        """Write the index, make it durable and move the shard into place (a shard without tiles isn't written)."""
+        if self.position == 0:
+            self.file.close()
+            self.temporary.unlink()
+            self.path.unlink(missing_ok=True)
+            return
+        index = self.index.tobytes()
+        self.file.write(index + int(google_crc32c.value(index)).to_bytes(4, "little"))
+        self.file.flush()
+        os.fsync(self.file.fileno())
+        self.file.close()
+        os.replace(self.temporary, self.path)
+
+    def abandon(self) -> None:
+        """Drop an unfinished shard (after a failure)."""
+        self.file.close()
+        self.temporary.unlink(missing_ok=True)
+
+
+class _TemporaryLevel:
+    """A level's full-precision values, kept until the levels made from it are built: one ``.npy`` file per chunk.
+
+    Plain files keep every worker busy (no shared writer). A chunk is exactly what one piece writes, so no two
+    workers write the same file; a chunk without data isn't written, and reads as NaN.
+    """
+
+    def __init__(self, folder: Path, shape: tuple[int, int, int], chunk: int) -> None:
+        """Use ``folder`` for a (band, rows, cols) level stored in square chunks of ``chunk`` cells."""
+        self.folder = folder
+        self.shape = shape
+        self.chunk = chunk
+        folder.mkdir(parents=True, exist_ok=True)
+
+    def save(self, row: int, col: int, values: NDArray[np.float64]) -> Path | None:
+        """Write the chunk whose top-left cell is (row, col); None (and nothing written) if it has no data."""
+        if not np.isfinite(values).any():
+            return None
+        path = self.folder / f"{row // self.chunk}_{col // self.chunk}.npy"
+        np.save(path, values)
+        return path
+
+    def read(self, rows: slice, cols: slice) -> NDArray[np.float64]:
+        """Read a (band, rows, cols) block, gathered from the chunks it covers."""
+        block = np.full((self.shape[0], rows.stop - rows.start, cols.stop - cols.start), np.nan)
+        for chunk_row in range(rows.start // self.chunk, (rows.stop - 1) // self.chunk + 1):
+            for chunk_col in range(cols.start // self.chunk, (cols.stop - 1) // self.chunk + 1):
+                path = self.folder / f"{chunk_row}_{chunk_col}.npy"
+                if not path.is_file():
+                    continue
+                values = np.load(path)
+                top = chunk_row * self.chunk
+                left = chunk_col * self.chunk
+                row_start = max(rows.start, top)
+                row_stop = min(rows.stop, top + values.shape[1])
+                col_start = max(cols.start, left)
+                col_stop = min(cols.stop, left + values.shape[2])
+                block[
+                    :, row_start - rows.start : row_stop - rows.start, col_start - cols.start : col_stop - cols.start
+                ] = values[:, row_start - top : row_stop - top, col_start - left : col_stop - left]
+        return block
+
+    def has_data(self, rows: slice, cols: slice) -> bool:
+        """Whether any chunk under the block was written."""
+        return any(
+            (self.folder / f"{chunk_row}_{chunk_col}.npy").is_file()
+            for chunk_row in range(rows.start // self.chunk, (rows.stop - 1) // self.chunk + 1)
+            for chunk_col in range(cols.start // self.chunk, (cols.stop - 1) // self.chunk + 1)
+        )
+
+
+class _Stopped(Exception):
+    """A worker stopping early because another one failed."""
 
 
 class _LayerBuilder:
-    """Build one layer: scan it, write level 0 (+ precise copy), then each coarser level, shard by shard."""
+    """Build one layer: scan it, write level 0 (+ precise copy), then each coarser level, shard by shard.
+
+    A layer has one or more bands. Blocks are always handled as (band, rows, cols); a single-band layer's arrays are
+    2D (rows, cols), a band layer's are 3D (band, rows, cols) with one band per tile (PLAN D29). Each level has its
+    own shard size (PLAN D30), so a medium-sized layer still spreads over every worker.
+    """
 
     def __init__(
         self,
@@ -1249,12 +1486,14 @@ class _LayerBuilder:
         recipe: dict[str, Any],
         workers: int | None,
         restart_hint: str,
+        band_names: list[str] | None = None,
         folder: str | None = None,
     ) -> None:
         """Gather what the build needs (see :meth:`Store.add_layer`).
 
-        ``folder`` is where the arrays are written, if not the layer's own folder (a rebuild writes beside it);
-        the description lists them under the layer's key.
+        ``band_names`` makes a band layer (3D arrays); without it the layer has one band (2D arrays). ``folder`` is
+        where the arrays are written, if not the layer's own folder (a rebuild writes beside it); the description
+        lists them under the layer's key.
         """
         self.store = store
         self.key = key
@@ -1269,9 +1508,8 @@ class _LayerBuilder:
         self.nodata = nodata
         self.recipe = recipe
         self.restart_hint = restart_hint
-        self.shard_size = store._description["tiles_per_shard"] * TILE_SIZE
-        self.piece_size: int = min(PIECE_SIZE, self.shard_size)
-        self.workers = workers or _default_workers(self.piece_size)
+        self.band_names = band_names
+        self.band_count = 1 if band_names is None else len(band_names)
         self.compression_level = store._description["compression_level"]
         self.build_folder = store.path / BUILD_FOLDER / key
         self.class_values: list[float] = []
@@ -1285,74 +1523,84 @@ class _LayerBuilder:
             self.factors = [round(cell / level_cells[0]) for cell in level_cells]
         rows, cols = layer_grid.shape
         self.shapes = [(math.ceil(rows / factor), math.ceil(cols / factor)) for factor in self.factors]
+        largest = store._description["tiles_per_shard"]
+        self.tiles_per_shard = [_tiles_per_shard(shape, largest) for shape in self.shapes]
+        self.shard_sizes = [tiles * TILE_SIZE for tiles in self.tiles_per_shard]
+        self.piece_sizes = [min(PIECE_SIZE, size) for size in self.shard_sizes]
+        self.workers = workers or _default_workers(self.piece_sizes[0], self.band_count)
 
+    # ---- the whole build
     def build(self, resume: bool) -> dict[str, Any]:
         """Run the whole build and return the layer's description (without the user-facing fields)."""
         fresh = self._start(resume)
         try:
-            lowest, highest, sample, valid_cells, class_values = self._scan()
-            if self.info.name == "phase":
-                # coarser levels hold circular means, anywhere in -pi to pi: the step must fit all of it
-                scale, offset = pick_scale(np.array([-math.pi, math.pi]), "phase", self.precision)
-            else:
-                scale, offset = pick_scale(np.array([lowest, highest]), self.info.name, self.precision)
-            self._check_scan(fresh, lowest, highest, valid_cells, class_values, scale, offset)
+            found = self._scan()
+            scales = []
+            for band in found:
+                if self.info.name == "phase":
+                    # coarser levels hold circular means, anywhere in -pi to pi: the step must fit all of it
+                    scales.append(pick_scale(np.array([-math.pi, math.pi]), "phase", self.precision))
+                else:
+                    scales.append(pick_scale(np.array([band.lowest, band.highest]), self.info.name, self.precision))
+            self._check_scan(fresh, found, scales)
         except Exception:
             if fresh:
                 # nothing was written yet: leave no unfinished build behind
                 shutil.rmtree(self.build_folder, ignore_errors=True)
                 _remove_if_empty(self.store.path / BUILD_FOLDER)
             raise
-        self.class_values = class_values
-        shapes = self.shapes
+        self.class_values = sorted(found[0].classes)
         # the consolidated metadata is a snapshot from before this layer's arrays existed: read the folder itself
         root = zarr.open_group(self.store.path, mode="a", zarr_format=3, use_consolidated=False)
-        level_paths = [f"{self.key}/{number}" for number in range(len(shapes))]
-        array_paths = [f"{self.folder}/{number}" for number in range(len(shapes))]
-        for number, shape in enumerate(shapes):
-            cell = self.layer_grid.cell[0] * self.factors[number]
-            self._array(root, array_paths[number], shape, "int16", NO_DATA, number, cell, scale, offset)
+        level_paths = [f"{self.key}/{number}" for number in range(len(self.shapes))]
+        array_paths = [f"{self.folder}/{number}" for number in range(len(self.shapes))]
+        for number in range(len(self.shapes)):
+            self._array(root, array_paths[number], number, "int16", NO_DATA, scales)
         precise_entry = None
         if self.precise_dtype is not None:
             precise_fill = _precise_fill(self.precise_dtype, self.nodata)
-            cell = self.layer_grid.cell[0]
-            self._array(root, f"{self.folder}/precise", shapes[0], self.precise_dtype, precise_fill, 0, cell, 1.0, 0.0)
+            self._array(root, f"{self.folder}/precise", 0, self.precise_dtype, precise_fill, None)
             integer_nodata = np.issubdtype(self.precise_dtype, np.integer) and self.nodata is not None
             precise_entry = {
                 "path": f"{self.key}/precise",
                 "dtype": str(self.precise_dtype),
                 "cell": self.layer_grid.cell[0],
-                "shape": list(shapes[0]),
+                "shape": list(self.shapes[0]),
+                "tiles_per_shard": self.tiles_per_shard[0],
                 "nodata": precise_fill if integer_nodata else None,
             }
         if self.explicit_levels:
-            self._write_level(root, 0, shapes[0], array_paths, shapes, scale, offset)
-            for number in range(1, len(shapes)):
-                self._write_explicit_level(root, number, array_paths[number], scale, offset)
+            self._write_level(0, array_paths, scales)
+            for number in range(1, len(self.shapes)):
+                self._write_explicit_level(number, array_paths[number], scales)
         else:
-            for number, shape in enumerate(shapes):
-                self._write_level(root, number, shape, array_paths, shapes, scale, offset)
+            for number in range(len(self.shapes)):
+                self._write_level(number, array_paths, scales)
         shutil.rmtree(self.build_folder, ignore_errors=True)
         _remove_if_empty(self.store.path / BUILD_FOLDER)
-        summary = stats(sample)
-        summary["min"] = lowest if valid_cells else None
-        summary["max"] = highest if valid_cells else None
-        summary["valid_fraction"] = valid_cells / (self.layer_grid.shape[0] * self.layer_grid.shape[1])
-        return {
-            "scale_factor": scale,
-            "add_offset": offset,
-            "stats": summary,
+        cells = self.layer_grid.shape[0] * self.layer_grid.shape[1]
+        summaries = [band.summary(cells) for band in found]
+        description: dict[str, Any] = {
             "grid": self.layer_grid.to_json(),
             "levels": [
                 {
                     "path": level_paths[number],
                     "cell": self.layer_grid.cell[0] * self.factors[number],
                     "shape": list(shape),
+                    "tiles_per_shard": self.tiles_per_shard[number],
                 }
-                for number, shape in enumerate(shapes)
+                for number, shape in enumerate(self.shapes)
             ],
             "precise": precise_entry,
         }
+        if self.band_names is None:
+            description.update({"scale_factor": scales[0][0], "add_offset": scales[0][1], "stats": summaries[0]})
+        else:
+            description["bands"] = [
+                {"name": name, "scale_factor": scale, "add_offset": offset, "stats": summary}
+                for name, (scale, offset), summary in zip(self.band_names, scales, summaries, strict=True)
+            ]
+        return description
 
     # ---- resuming
     def _start(self, resume: bool) -> bool:
@@ -1366,10 +1614,11 @@ class _LayerBuilder:
             "recipe": self.recipe,
             "shape": list(self.values.shape),
             "dtype": str(np.dtype(self.values.dtype)),
+            "bands": self.band_names,
             "grid": self.layer_grid.to_json(),
             "precise_dtype": None if self.precise_dtype is None else str(self.precise_dtype),
-            "shard_size": self.shard_size,
-            "piece_size": self.piece_size,
+            "shard_sizes": self.shard_sizes,
+            "piece_sizes": self.piece_sizes,
             "compression_level": self.compression_level,
             "folder": self.folder,
         }
@@ -1388,295 +1637,401 @@ class _LayerBuilder:
         settings_file.write_text(json.dumps(settings), encoding="utf-8")
         return True
 
-    def _check_scan(
-        self,
-        fresh: bool,
-        lowest: float,
-        highest: float,
-        valid_cells: int,
-        class_values: list[float],
-        scale: float,
-        offset: float,
-    ) -> None:
+    def _check_scan(self, fresh: bool, found: list["_BandScan"], scales: list[tuple[float, float]]) -> None:
         """Save what the scan found, or, when resuming, check the values haven't changed since the build began."""
-        found = {
-            "lowest": lowest if valid_cells else None,
-            "highest": highest if valid_cells else None,
-            "valid_cells": valid_cells,
-            "classes": class_values,
-            "scale": scale,
-            "offset": offset,
+        record = {
+            "bands": [
+                {
+                    "lowest": band.lowest if band.valid_cells else None,
+                    "highest": band.highest if band.valid_cells else None,
+                    "valid_cells": band.valid_cells,
+                    "classes": sorted(band.classes),
+                }
+                for band in found
+            ],
+            "scales": scales,
             "fingerprints": self.fingerprints,
         }
         scan_file = self.build_folder / "scan.json"
         if fresh or not scan_file.is_file():
-            scan_file.write_text(json.dumps(found), encoding="utf-8")
+            scan_file.write_text(json.dumps(record), encoding="utf-8")
             return
-        if json.loads(scan_file.read_text(encoding="utf-8")) != json.loads(json.dumps(found)):
+        if json.loads(scan_file.read_text(encoding="utf-8")) != json.loads(json.dumps(record)):
             raise ValueError(
                 f"layer {self.key!r}'s values changed since its unfinished build began; {self.restart_hint}"
             )
 
-    def _done_pieces(self) -> set[str]:
-        """List the pieces already written (one line each in progress.txt)."""
+    def _done_shards(self) -> set[str]:
+        """List the shards already written (one line each in progress.txt).
+
+        Only whole lines count: a line cut short by a crash (no newline yet) could name another shard.
+        """
         progress = self.build_folder / "progress.txt"
         if not progress.is_file():
             return set()
-        return {line for line in progress.read_text(encoding="utf-8").splitlines() if line}
+        whole_lines = progress.read_text(encoding="utf-8", errors="replace").split("\n")[:-1]
+        return {line for line in whole_lines if line}
 
-    def _mark_done(self, piece_name: str) -> None:
-        """Record one finished piece (appended, flushed and synced, so a crash never loses a finished piece)."""
+    def _mark_done(self, shard_name: str) -> None:
+        """Record one finished shard.
+
+        The shard's files are already on the disk (synced), so this line needs no sync of its own: losing it in a
+        crash only means writing that shard again. (Syncing here, under the lock, made the workers wait in turn.)
+        """
         with self.progress_lock, (self.build_folder / "progress.txt").open("a", encoding="utf-8") as progress:
-            progress.write(piece_name + "\n")
-            progress.flush()
-            os.fsync(progress.fileno())
+            progress.write(shard_name + "\n")
+
+    # ---- reading blocks
+    def _source_block(self, rows: slice, cols: slice) -> tuple[NDArray[Any], NDArray[np.float64]]:
+        """Read one block of the source as (band, rows, cols): its own values, and the layer's values (prepared)."""
+        source = np.asarray(self.values[rows, cols])
+        if source.ndim == 2:
+            source = source[np.newaxis]
+        if len(source) == 1:
+            prepared = self.prepare(source[0])[np.newaxis]  # no stacking copy for one band
+        else:
+            prepared = np.stack([self.prepare(band) for band in source])
+        return source, prepared
+
+    def _pieces_of_level(self, number: int) -> list[tuple[slice, slice]]:
+        """List a level's pieces, shard by shard."""
+        return [
+            piece
+            for shard in _blocks(self.shapes[number], self.shard_sizes[number])
+            for piece in _pieces(shard, self.piece_sizes[number])
+        ]
 
     # ---- the passes
-    def _scan(self) -> tuple[float, float, NDArray[np.float64], int, list[float]]:
-        """Read the source once: exact range, valid cells, a sample for colours, and the classes of categories."""
+    def _scan(self) -> list["_BandScan"]:
+        """Read the source once: each band's exact range, valid cells, colour sample, and categories' classes."""
         total_cells = self.layer_grid.shape[0] * self.layer_grid.shape[1]
         share = min(1.0, SAMPLE_SIZE / total_cells)
         categorical = self.info.name == "categorical"
 
-        def scan_piece(piece: tuple[slice, slice]) -> _PieceScan:
+        def scan_piece(piece: tuple[slice, slice]) -> tuple[list[_PieceScan], str]:
             rows, cols = piece
             if not self._piece_has_data(0, rows, cols):
-                return _PieceScan(math.inf, -math.inf, 0, np.array([], dtype=np.float64), set())
-            block = self.prepare(np.asarray(self.values[rows, cols]))
+                return [_PieceScan.empty() for _ in range(self.band_count)], ""
+            _, block = self._source_block(rows, cols)
             if np.isinf(block).any():
                 raise ValueError(f"layer {self.key!r} contains infinity; use NaN or nodata for no data")
             fingerprint = hashlib.blake2b(np.ascontiguousarray(block).data, digest_size=16).hexdigest()
-            with_data = block[np.isfinite(block)]
-            if with_data.size == 0:
-                return _PieceScan(math.inf, -math.inf, 0, np.array([], dtype=np.float64), set(), fingerprint)
+            scans = []
+            for band_number, band in enumerate(block):
+                with_data = band[np.isfinite(band)]
+                if with_data.size == 0:
+                    scans.append(_PieceScan.empty())
+                    continue
+                classes: set[float] = set()
+                if categorical:
+                    not_whole = with_data[with_data != np.round(with_data)]
+                    if not_whole.size:
+                        raise ValueError(
+                            f"categorical layer {self.key!r} has values that aren't whole numbers "
+                            f"(e.g. {not_whole[0]:g})"
+                        )
+                    classes = set(np.unique(with_data).tolist())
+                    if len(classes) > 65_533:
+                        raise ValueError(f"layer {self.key!r} has more classes than int16 holds")
+                # a sample that doesn't depend on which worker read which piece first
+                generator = np.random.default_rng([rows.start, cols.start, band_number])
+                take = min(with_data.size, max(1, math.ceil(with_data.size * share)))
+                sample = generator.choice(with_data, size=take, replace=False)
+                scans.append(
+                    _PieceScan(float(with_data.min()), float(with_data.max()), int(with_data.size), sample, classes)
+                )
+            return scans, fingerprint
+
+        found = _in_parallel(self.workers, scan_piece, self._pieces_of_level(0), threading.Event())
+        self.fingerprints = [fingerprint for _, fingerprint in found]
+        bands = []
+        for band_number in range(self.band_count):
+            pieces = [scans[band_number] for scans, _ in found]
             classes: set[float] = set()
-            if categorical:
-                not_whole = with_data[with_data != np.round(with_data)]
-                if not_whole.size:
-                    raise ValueError(
-                        f"categorical layer {self.key!r} has values that aren't whole numbers (e.g. {not_whole[0]:g})"
-                    )
-                classes = set(np.unique(with_data).tolist())
+            for piece in pieces:
+                classes.update(piece.classes)
                 if len(classes) > 65_533:
                     raise ValueError(f"layer {self.key!r} has more classes than int16 holds")
-            # a sample that doesn't depend on which worker read which piece first
-            generator = np.random.default_rng([rows.start, cols.start])
-            take = min(with_data.size, max(1, math.ceil(with_data.size * share)))
-            sample = generator.choice(with_data, size=take, replace=False)
-            return _PieceScan(
-                float(with_data.min()), float(with_data.max()), int(with_data.size), sample, classes, fingerprint
+            valid_cells = sum(piece.valid_cells for piece in pieces)
+            bands.append(
+                _BandScan(
+                    lowest=min((piece.lowest for piece in pieces), default=math.inf) if valid_cells else math.nan,
+                    highest=max((piece.highest for piece in pieces), default=-math.inf) if valid_cells else math.nan,
+                    valid_cells=valid_cells,
+                    sample=np.concatenate([piece.sample for piece in pieces]),
+                    classes=classes,
+                )
             )
-
-        pieces = [
-            piece
-            for shard in _blocks(self.layer_grid.shape, self.shard_size)
-            for piece in _pieces(shard, self.piece_size)
-        ]
-        found = _in_parallel(self.workers, scan_piece, pieces, threading.Event())
-        self.fingerprints = [piece.fingerprint for piece in found]
-        valid_cells = sum(piece.valid_cells for piece in found)
-        if valid_cells == 0:
-            return math.nan, math.nan, np.array([], dtype=np.float64), 0, []
-        lowest = min(piece.lowest for piece in found)
-        highest = max(piece.highest for piece in found)
-        class_values: set[float] = set()
-        for piece in found:
-            class_values.update(piece.classes)
-            if len(class_values) > 65_533:
-                raise ValueError(f"layer {self.key!r} has more classes than int16 holds")
-        sample = np.concatenate([piece.sample for piece in found])
-        return lowest, highest, sample, valid_cells, sorted(class_values)
+        return bands
 
     def _array(
         self,
         root: zarr.Group,
         path: str,
-        shape: tuple[int, int],
+        level: int,
         dtype: Any,
         fill: Any,
-        level: int,
-        cell: float,
-        scale: float,
-        offset: float,
+        scales: list[tuple[float, float]] | None,
     ) -> None:
-        """Create one sharded array (unless a resumed build made it already)."""
+        """Create one sharded array (unless a resumed build made it already): 2D, or 3D for a band layer."""
         if _exists(root, path):
             return
+        shard = self.shard_sizes[level]
+        cell = self.layer_grid.cell[0] * self.factors[level]
+        attributes: dict[str, Any] = {"cell": cell}
+        if self.band_names is None:
+            shape: tuple[int, ...] = self.shapes[level]
+            chunks: tuple[int, ...] = (TILE_SIZE, TILE_SIZE)
+            shards: tuple[int, ...] = (shard, shard)
+            dimension_names: tuple[str, ...] = (f"y{level}", f"x{level}")
+            if scales is not None:
+                attributes.update({"scale_factor": scales[0][0], "add_offset": scales[0][1]})
+            else:
+                attributes.update({"scale_factor": 1.0, "add_offset": 0.0})
+        else:
+            # one band per tile: the viewer fetches only the bands it shows
+            shape = (self.band_count, *self.shapes[level])
+            chunks = (1, TILE_SIZE, TILE_SIZE)
+            shards = (1, shard, shard)
+            dimension_names = ("band", f"y{level}", f"x{level}")
+            attributes["band_names"] = self.band_names
+            if scales is not None:
+                # not CF's scale_factor / add_offset: those are one number per array
+                attributes["band_scale_factors"] = [scale for scale, _ in scales]
+                attributes["band_add_offsets"] = [offset for _, offset in scales]
         root.create_array(
             name=path,
             shape=shape,
             dtype=dtype,
-            chunks=(TILE_SIZE, TILE_SIZE),
-            shards=(self.shard_size, self.shard_size),
+            chunks=chunks,
+            shards=shards,
             compressors=GzipCodec(level=self.compression_level),
             fill_value=fill,
-            dimension_names=(f"y{level}", f"x{level}"),
-            attributes={"scale_factor": scale, "add_offset": offset, "cell": cell},
+            dimension_names=dimension_names,
+            attributes=attributes,
             config={"write_empty_chunks": False},
         )
 
-    def _temporary(self, level: int, shape: tuple[int, int]) -> zarr.Array[Any]:
-        """Open (or make) the full-precision values of a level, kept until the levels made from them are built.
+    def _temporary(self, level: int) -> _TemporaryLevel:
+        """Give a level's full-precision values: made by the level below (auto pyramid), or level 0's own (explicit)."""
+        chunk = self.piece_sizes[0] if self.explicit_levels else self.piece_sizes[level - 1] // 2
+        return _TemporaryLevel(self.build_folder / f"level{level}", (self.band_count, *self.shapes[level]), chunk)
 
-        They are a separate Zarr array inside ``_build/``, outside the store's hierarchy, so Zarr's consolidated
-        metadata never lists them. One chunk holds exactly what one piece writes (a coarsened piece for the usual
-        pyramid, the piece itself for explicit levels), so no two workers share a chunk.
-        """
-        path = self.build_folder / f"level{level}"
-        if (path / "zarr.json").is_file():
-            return zarr.open_array(store=str(path), mode="r+")
-        chunk = self._temporary_chunk()
-        return zarr.create_array(
-            store=str(path), shape=shape, dtype="float64", chunks=(chunk, chunk), fill_value=np.nan
-        )
-
-    def _temporary_chunk(self) -> int:
-        """Give the chunk size of the temporary full-precision levels."""
-        return self.piece_size if self.explicit_levels else self.piece_size // 2
-
-    def _write_level(
-        self,
-        root: zarr.Group,
-        number: int,
-        shape: tuple[int, int],
-        level_paths: list[str],
-        shapes: list[tuple[int, int]],
-        scale: float,
-        offset: float,
-    ) -> None:
+    def _write_level(self, number: int, array_paths: list[str], scales: list[tuple[float, float]]) -> None:
         """Write one level shard by shard (piece by piece inside each), and the full-precision input of the next."""
-        display = _get_array(root, level_paths[number])
-        precise = _get_array(root, f"{self.folder}/precise") if self.precise_dtype is not None and number == 0 else None
-        has_next = number + 1 < len(shapes)
+        precise_path = f"{self.folder}/precise" if self.precise_dtype is not None and number == 0 else None
+        has_next = number + 1 < len(self.shapes)
         if self.explicit_levels:
             # every explicit level is made from level 0's full-precision values, kept as they are
-            next_values = self._temporary(0, shapes[0]) if has_next else None
+            next_level = self._temporary(0) if has_next else None
         else:
-            next_values = self._temporary(number + 1, shapes[number + 1]) if has_next else None
-        this_values = None if number == 0 else self._temporary(number, shape)
-        done = self._done_pieces()
-        stop = threading.Event()
+            next_level = self._temporary(number + 1) if has_next else None
+        this_level = None if number == 0 else self._temporary(number)
 
-        def write_piece(rows: slice, cols: slice) -> None:
-            """Write one piece of this level (it lies inside one shard, which only this worker writes)."""
-            if this_values is None:
+        def write_piece(
+            rows: slice, cols: slice, shard: tuple[slice, slice], files: dict[str, list[_ShardFile]]
+        ) -> list[Path]:
+            """Write one piece of this level into its shard's files; returns the temporary files it wrote."""
+            if this_level is None:
                 # level 0 comes from the source itself
-                source_block = np.asarray(self.values[rows, cols])
-                block = self.prepare(source_block)
-                if precise is not None:
-                    if np.issubdtype(precise.dtype, np.integer):
-                        precise[rows, cols] = np.asarray(source_block, dtype=precise.dtype)
+                source, block = self._source_block(rows, cols)
+                if precise_path is not None and self.precise_dtype is not None:
+                    if np.issubdtype(self.precise_dtype, np.integer):
+                        exact = np.asarray(source, dtype=self.precise_dtype)
                     else:
-                        precise[rows, cols] = block.astype(precise.dtype)
+                        exact = block.astype(self.precise_dtype)
+                    _add_tiles(
+                        files["precise"], exact, rows, cols, shard, _precise_fill(self.precise_dtype, self.nodata)
+                    )
             else:
                 # coarser levels come from the full-precision values of the level below
-                block = np.asarray(this_values[rows, cols], dtype=np.float64)
-            display[rows, cols] = pack(block, scale, offset)
-            written = [self._shard_file(level_paths[number], rows, cols)]
-            if precise is not None:
-                written.append(self._shard_file(f"{self.folder}/precise", rows, cols))
-            if next_values is not None and self.explicit_levels:
-                next_values[rows, cols] = block
-                chunk = self._temporary_chunk()
-                written.append(self.build_folder / "level0" / "c" / str(rows.start // chunk) / str(cols.start // chunk))
-            elif next_values is not None:
-                coarser = coarsen(block, self.method)
-                row_start = rows.start // 2
-                col_start = cols.start // 2
-                next_values[row_start : row_start + coarser.shape[0], col_start : col_start + coarser.shape[1]] = (
-                    coarser
-                )
-                chunk = self._temporary_chunk()
-                written.append(
-                    self.build_folder / f"level{number + 1}" / "c" / str(row_start // chunk) / str(col_start // chunk)
-                )
-            # the data reaches the disk before the piece is recorded as done
-            for file in written:
-                _sync(file)
+                block = this_level.read(rows, cols)
+            codes = np.stack([pack(band, scale, offset) for band, (scale, offset) in zip(block, scales, strict=True)])
+            _add_tiles(files["display"], codes, rows, cols, shard, NO_DATA)
+            if next_level is None:
+                return []
+            if self.explicit_levels:
+                saved = next_level.save(rows.start, cols.start, block)
+            else:
+                coarser = np.stack([coarsen(band, self.method) for band in block])
+                saved = next_level.save(rows.start // 2, cols.start // 2, coarser)
+            return [] if saved is None else [saved]
 
-        def write_shard(shard: tuple[slice, slice]) -> None:
-            for rows, cols in _pieces(shard, self.piece_size):
-                if stop.is_set():
-                    return
-                piece_name = f"{number} {rows.start} {cols.start}"
-                if piece_name in done or not self._piece_has_data(number, rows, cols):
-                    # an empty piece writes nothing: its tiles stay "no data" (and it is quick to check again)
-                    continue
-                write_piece(rows, cols)
-                self._mark_done(piece_name)
+        def open_files(corner: tuple[int, int]) -> dict[str, list[_ShardFile]]:
+            files = {"display": self._shard_files(array_paths[number], number, corner)}
+            if precise_path is not None:
+                files["precise"] = self._shard_files(precise_path, number, corner)
+            return files
 
-        _in_parallel(self.workers, write_shard, list(_blocks(shape, self.shard_size)), stop)
-        if this_values is not None:
+        self._write_shards(number, write_piece, open_files)
+        if this_level is not None:
             # this level's full-precision values were only needed to build it and the next one
-            shutil.rmtree(self.build_folder / f"level{number}", ignore_errors=True)
+            shutil.rmtree(this_level.folder, ignore_errors=True)
 
-    def _write_explicit_level(self, root: zarr.Group, number: int, path: str, scale: float, offset: float) -> None:
+    def _write_explicit_level(self, number: int, path: str, scales: list[tuple[float, float]]) -> None:
         """Write one level of an explicit list: each cell the ``coarsen`` of its whole group of level-0 cells.
 
-        Each piece reads level 0's full-precision values in square parts of at most ``PART_SOURCE_CELLS`` cells, so
-        memory stays bounded for any factor.
+        Each piece reads level 0's full-precision values in square parts of at most ``PART_SOURCE_CELLS`` cells per
+        band, so memory stays bounded for any factor.
         """
-        display = _get_array(root, path)
-        full = self._temporary(0, self.shapes[0])
+        full = self._temporary(0)
         factor = self.factors[number]
-        done = self._done_pieces()
-        stop = threading.Event()
+        side = max(1, math.isqrt(PART_SOURCE_CELLS // (factor * factor)))  # coarse cells per part side
 
-        def write_shard(shard: tuple[slice, slice]) -> None:
-            for rows, cols in _pieces(shard, self.piece_size):
-                if stop.is_set():
-                    return
-                piece_name = f"{number} {rows.start} {cols.start}"
-                if piece_name in done or not self._piece_has_data(number, rows, cols):
-                    continue
-                block = np.full((rows.stop - rows.start, cols.stop - cols.start), np.nan)
-                side = max(1, math.isqrt(PART_SOURCE_CELLS // (factor * factor)))  # coarse cells per part side
-                for row_start in range(rows.start, rows.stop, side):
-                    row_stop = min(row_start + side, rows.stop)
-                    for col_start in range(cols.start, cols.stop, side):
-                        col_stop = min(col_start + side, cols.stop)
-                        source = full[row_start * factor : row_stop * factor, col_start * factor : col_stop * factor]
+        def write_piece(
+            rows: slice, cols: slice, shard: tuple[slice, slice], files: dict[str, list[_ShardFile]]
+        ) -> list[Path]:
+            block = np.full((self.band_count, rows.stop - rows.start, cols.stop - cols.start), np.nan)
+            for row_start in range(rows.start, rows.stop, side):
+                row_stop = min(row_start + side, rows.stop)
+                for col_start in range(cols.start, cols.stop, side):
+                    col_stop = min(col_start + side, cols.stop)
+                    source = full.read(
+                        slice(row_start * factor, min(row_stop * factor, self.shapes[0][0])),
+                        slice(col_start * factor, min(col_stop * factor, self.shapes[0][1])),
+                    )
+                    for band_number, band in enumerate(source):
                         block[
+                            band_number,
                             row_start - rows.start : row_stop - rows.start,
                             col_start - cols.start : col_stop - cols.start,
-                        ] = coarsen(source, self.method, factor)
-                display[rows, cols] = pack(block, scale, offset)
-                _sync(self._shard_file(path, rows, cols))
-                self._mark_done(piece_name)
+                        ] = coarsen(band, self.method, factor)
+            codes = np.stack([pack(band, scale, offset) for band, (scale, offset) in zip(block, scales, strict=True)])
+            _add_tiles(files["display"], codes, rows, cols, shard, NO_DATA)
+            return []
 
-        _in_parallel(self.workers, write_shard, list(_blocks(self.shapes[number], self.shard_size)), stop)
+        self._write_shards(number, write_piece, lambda corner: {"display": self._shard_files(path, number, corner)})
+
+    def _write_shards(
+        self,
+        number: int,
+        write_piece: Callable[[slice, slice, tuple[slice, slice], dict[str, list[_ShardFile]]], list[Path]],
+        open_files: Callable[[tuple[int, int]], dict[str, list[_ShardFile]]],
+    ) -> None:
+        """Write every shard of a level on the workers, each shard by one worker, and record each finished shard."""
+        done = self._done_shards()
+        stop = threading.Event()
+        shard_size = self.shard_sizes[number]
+
+        def write_shard(shard: tuple[slice, slice]) -> None:
+            rows, cols = shard
+            shard_name = f"{number} {rows.start} {cols.start}"
+            if shard_name in done or stop.is_set():
+                return
+            files = open_files((rows.start // shard_size, cols.start // shard_size))
+            every_file = [file for group in files.values() for file in group]
+            temporaries: list[Path] = []
+            try:
+                for piece_rows, piece_cols in _pieces(shard, self.piece_sizes[number]):
+                    if stop.is_set():
+                        raise _Stopped
+                    if self._piece_has_data(number, piece_rows, piece_cols):
+                        temporaries += write_piece(piece_rows, piece_cols, shard, files)
+                for file in every_file:
+                    file.finish()
+            except _Stopped:
+                for file in every_file:
+                    file.abandon()
+                return
+            except BaseException:
+                for file in every_file:
+                    file.abandon()
+                raise
+            # the next level's values reach the disk before the shard is recorded as done
+            for path in temporaries:
+                _sync(path)
+            self._mark_done(shard_name)
+
+        _in_parallel(self.workers, write_shard, list(_blocks(self.shapes[number], shard_size)), stop)
 
     def _piece_has_data(self, level: int, rows: slice, cols: slice) -> bool:
         """Whether a piece of a level can hold any data (pieces outside a source's area are skipped).
 
-        Level 0 asks the source (a mapped raster knows its area); a coarser level checks whether the level below
-        wrote any of the temporary chunks under the piece (Zarr writes no chunk that is all no data).
+        Level 0 asks the source (a mapped raster knows its area); a coarser level checks whether any of the
+        full-precision chunks it is made from was written (a chunk without data isn't).
         """
         if level == 0:
             check = getattr(self.values, "may_have_data", None)
             return True if check is None else bool(check(rows, cols))
-        chunk = self._temporary_chunk()
         if self.explicit_levels:
-            # the level-0 cells this piece is made from
             factor = self.factors[level]
-            chunks = self.build_folder / "level0" / "c"
-            first_row, last_row = rows.start * factor, rows.stop * factor - 1
-            first_col, last_col = cols.start * factor, cols.stop * factor - 1
-        else:
-            chunks = self.build_folder / f"level{level}" / "c"
-            first_row, last_row = rows.start, rows.stop - 1
-            first_col, last_col = cols.start, cols.stop - 1
-        return any(
-            (chunks / str(chunk_row) / str(chunk_col)).is_file()
-            for chunk_row in range(first_row // chunk, last_row // chunk + 1)
-            for chunk_col in range(first_col // chunk, last_col // chunk + 1)
-        )
+            first_rows, first_cols = self.shapes[0]
+            return self._temporary(0).has_data(
+                slice(rows.start * factor, min(rows.stop * factor, first_rows)),
+                slice(cols.start * factor, min(cols.stop * factor, first_cols)),
+            )
+        return self._temporary(level).has_data(rows, cols)
 
-    def _shard_file(self, array_path: str, rows: slice, cols: slice) -> Path:
-        """Find the file of the shard that cell (rows.start, cols.start) of an array lies in."""
-        return (
-            self.store.path / array_path / "c" / str(rows.start // self.shard_size) / str(cols.start // self.shard_size)
+    def _shard_files(self, array_path: str, level: int, corner: tuple[int, int]) -> list[_ShardFile]:
+        """Start the files of one shard of an array: one, or one per band for a band layer."""
+        folder = self.store.path / array_path / "c"
+        place = [str(corner[0]), str(corner[1])]
+        paths = (
+            [folder.joinpath(*place)]
+            if self.band_names is None
+            else [folder.joinpath(str(band), *place) for band in range(self.band_count)]
         )
+        return [_ShardFile(path, self.tiles_per_shard[level], self.compression_level) for path in paths]
+
+
+@dataclass
+class _BandScan:
+    """What the scan found in one band of a layer."""
+
+    lowest: float
+    highest: float
+    valid_cells: int
+    sample: NDArray[np.float64]
+    classes: set[float]
+
+    def summary(self, cells: int) -> dict[str, float | None]:
+        """Summarise the band for the viewer: colour range, exact min and max, and its share of cells with data."""
+        summary = stats(self.sample)
+        summary["min"] = self.lowest if self.valid_cells else None
+        summary["max"] = self.highest if self.valid_cells else None
+        summary["valid_fraction"] = self.valid_cells / cells
+        return summary
+
+
+def _add_tiles(
+    files: list[_ShardFile], block: NDArray[Any], rows: slice, cols: slice, shard: tuple[slice, slice], fill: Any
+) -> None:
+    """Add a piece's tiles to its shard's files (one per band), padding edge tiles with ``fill`` as Zarr does.
+
+    A tile that is all ``fill`` isn't stored: it reads back as ``fill`` (Zarr's empty chunk).
+    """
+    shard_rows, shard_cols = shard
+    for band_number, band in enumerate(block):
+        for top in range(rows.start, rows.stop, TILE_SIZE):
+            for left in range(cols.start, cols.stop, TILE_SIZE):
+                part = band[
+                    top - rows.start : top - rows.start + TILE_SIZE, left - cols.start : left - cols.start + TILE_SIZE
+                ]
+                tile = np.full((TILE_SIZE, TILE_SIZE), fill, dtype=block.dtype)
+                tile[: part.shape[0], : part.shape[1]] = part
+                empty = np.isnan(tile).all() if isinstance(fill, float) and math.isnan(fill) else (tile == fill).all()
+                if not empty:
+                    files[band_number].add(
+                        (top - shard_rows.start) // TILE_SIZE, (left - shard_cols.start) // TILE_SIZE, tile
+                    )
+
+
+def _tiles_per_shard(shape: tuple[int, int], largest: int) -> int:
+    """Choose an array's tiles per shard: enough shards to keep every worker busy (PLAN D30).
+
+    The largest power of two up to ``largest`` that still gives at least 16 shards, and at least 1.
+
+    Examples
+    --------
+    >>> _tiles_per_shard((5000, 5000), 64), _tiles_per_shard((100_000, 100_000), 64), _tiles_per_shard((300, 300), 64)
+    (4, 64, 1)
+    """
+    tile_rows = math.ceil(shape[0] / TILE_SIZE)
+    tile_cols = math.ceil(shape[1] / TILE_SIZE)
+    tiles = largest
+    while tiles > 1 and math.ceil(tile_rows / tiles) * math.ceil(tile_cols / tiles) < 16:
+        tiles //= 2
+    return tiles
 
 
 # ---------------------------------------------------------------------- helpers
@@ -1710,9 +2065,16 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _saved_source(saved: Any) -> Any:
+    """Turn a recipe's saved source back into what add_layer takes (a list's ``[path, band]`` pairs become tuples)."""
+    if isinstance(saved, list):
+        return [tuple(item) if isinstance(item, list) else item for item in saved]
+    return saved
+
+
 def _layer_choices(arguments: dict[str, Any]) -> dict[str, Any]:
     """Turn a recipe's saved choices back into add_layer's keyword arguments."""
-    choices = {name: arguments[name] for name in LAYER_CHOICES}
+    choices = {name: arguments.get(name, LAYER_DEFAULTS.get(name)) for name in LAYER_CHOICES}
     if choices["classes"] is not None:
         choices["classes"] = {value: (name, colour) for value, name, colour in choices["classes"]}
     if choices["range"] is not None:
@@ -1827,17 +2189,73 @@ def _set_nodata(raster: Raster, nodata: Any) -> None:
         raster.nodata = float(np.asarray(raster.nodata).astype(raster.dtype))
 
 
-def _rebuildable(source: Any) -> str | None:
-    """Keep the source for the recipe if it is a path or URL (anything else can't be saved; it is given again).
+def _rebuildable(source: Any) -> Any:
+    """Keep the source for the recipe if it is a path or URL, or a list of them (``(path, band)`` pairs too).
 
-    A local path is kept as a full path, so a rebuild from another folder still finds the same file.
+    Anything else (arrays, DataArrays) can't be saved; a rebuild asks for it again. A local path is kept as a full
+    path, so a rebuild from another folder still finds the same file.
     """
+    if isinstance(source, list):
+        kept = [
+            [_rebuildable(item[0]), item[1]] if isinstance(item, tuple) and len(item) == 2 else _rebuildable(item)
+            for item in source
+        ]
+        missing = any(item is None or (isinstance(item, list) and item[0] is None) for item in kept)
+        return None if missing else kept
     if not isinstance(source, str | Path):
         return None
     text = str(source)
     if "://" in text or text.startswith("/vsi") or not Path(text).exists():
         return text
     return str(Path(text).resolve())
+
+
+def _open_layer_source(source: Any, *, kind: str, band: int, bands: Any, grid: Grid) -> list[Raster]:
+    """Open a layer's source: its bands for kind "bands", else one band (an array without a CRS must be on ``grid``)."""
+    if kind == "bands":
+        return open_bands(source, bands=bands)
+    single = open_raster(source, band=band)
+    return [single if single is not None else array_raster(_plain_array(source, grid), grid)]
+
+
+def _view_bands(chosen: Any) -> list[str]:
+    """Read one view's band names (a single name, or a list of them)."""
+    return [chosen] if isinstance(chosen, str) else [str(name) for name in chosen]
+
+
+def _views(views: dict[str, Any] | None, names: list[str]) -> dict[str, dict[str, Any]]:
+    """Check a band layer's views: 1 band name = that band, 2 = their normalised difference, 3 = red, green, blue.
+
+    Without views, "true colour" when bands are named red, green and blue.
+
+    Raises
+    ------
+    ValueError
+        For a view of no band or more than 3, or a band name the layer doesn't have.
+
+    Examples
+    --------
+    >>> _views({"snow index": ["green", "swir"]}, ["green", "swir"])
+    {'snow index': {'type': 'normalized_difference', 'bands': ['green', 'swir']}}
+    """
+    if views is None:
+        by_lower_case = {name.lower(): name for name in names}
+        if not {"red", "green", "blue"} <= set(by_lower_case):
+            return {}
+        colours = [by_lower_case[colour] for colour in ("red", "green", "blue")]
+        return {"true colour": {"type": "rgb", "bands": colours}}
+    checked = {}
+    for view, chosen in views.items():
+        bands = _view_bands(chosen)
+        if len(bands) not in VIEW_TYPES:
+            raise ValueError(
+                f"view {view!r} uses {len(bands)} bands; a view uses 1, 2 (an index) or 3 (red, green, blue)"
+            )
+        unknown = [band for band in bands if band not in names]
+        if unknown:
+            raise ValueError(f"view {view!r} names bands this layer doesn't have: {unknown}; its bands are {names}")
+        checked[str(view)] = {"type": VIEW_TYPES[len(bands)], "bands": bands}
+    return checked
 
 
 def _nodata_choice(nodata: Any) -> Any:
@@ -1985,10 +2403,13 @@ def _in_parallel[Item, Result](
         return [job.result() for job in jobs]
 
 
-def _default_workers(piece_size: int) -> int:
-    """Choose the worker count: the CPU count - 1, but no more than fit in half the machine's memory (PLAN D22)."""
+def _default_workers(piece_size: int, bands: int = 1) -> int:
+    """Choose the worker count: the CPU count - 1, but no more than fit in half the machine's memory (PLAN D22).
+
+    A worker holds one piece of every band at once.
+    """
     wanted = max(1, (os.cpu_count() or 1) - 1)
-    per_worker = piece_size * piece_size * BYTES_PER_PIECE_CELL
+    per_worker = piece_size * piece_size * BYTES_PER_PIECE_CELL * bands
     fit = max(1, (_total_memory() // 2) // per_worker)
     return min(wanted, fit)
 
@@ -2075,13 +2496,23 @@ def _default_range(info: KindInfo, summary: dict[str, float | None]) -> list[flo
     return [low, high]
 
 
-def _read_sample_of_shards(array: zarr.Array[Any], tiles_per_shard: int) -> None:
-    """Read the first tile of up to 5 shards chosen at random (Zarr checks each shard index's checksum)."""
-    shard_size = tiles_per_shard * TILE_SIZE
-    rows, cols = array.shape
-    corners = [(row, col) for row in range(0, rows, shard_size) for col in range(0, cols, shard_size)]
-    for row, col in random.sample(corners, min(5, len(corners))):
-        array[row : min(row + TILE_SIZE, rows), col : min(col + TILE_SIZE, cols)]
+def _read_sample_of_shards(array: zarr.Array[Any]) -> None:
+    """Read the first tile of up to 5 shards chosen at random (Zarr checks each shard index's checksum).
+
+    A band layer's array has one shard per band and place; the sample picks both at random.
+    """
+    shard_size = (array.shards or array.chunks)[-1]
+    rows, cols = array.shape[-2:]
+    bands = array.shape[0] if array.ndim == 3 else 1
+    corners = [
+        (band, row, col)
+        for band in range(bands)
+        for row in range(0, rows, shard_size)
+        for col in range(0, cols, shard_size)
+    ]
+    for band, row, col in random.sample(corners, min(5, len(corners))):
+        tile = (slice(row, min(row + TILE_SIZE, rows)), slice(col, min(col + TILE_SIZE, cols)))
+        array[(band, *tile) if array.ndim == 3 else tile]
 
 
 def _get_array(root: zarr.Group, path: str) -> zarr.Array[Any]:
