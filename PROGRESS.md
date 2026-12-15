@@ -307,3 +307,66 @@ found 10 problems and 13 nits; all fixed, among them:
 
 Try it:
 `.venv\Scripts\python -c "import zarrscape.examples as ex; print(ex.synthetic('site.zarr', overwrite=True).describe())"`
+
+
+## 2026-12-14 · WP5b multi-band layers + faster builds · ✅
+Built (PLAN D29-D32; Anant chose "keep multiple bands, and RGB fits in there"):
+- **Band layers**, `add_layer(key, source, kind="bands", bands="all", band_names=None, views=None)`:
+  - source: a multi-band file or URL (all bands, or e.g. `bands=[4, 3, 2]`), a 3D xarray DataArray (any dimension
+    order), or a list of single-band sources (paths, URLs, `(path, band)`, `(array, Grid)`), each band mapped with
+    its own resampling, so 10 m and 20 m bands share one grid;
+  - stored as (band, y, x) arrays with one band per tile, so the viewer fetches only the bands a view uses; each
+    band has its own int16 step, statistics and colour range; no precise copy unless asked (then float64);
+  - `views`: 1 band name = that band, 2 = normalised difference (a snow index or NDVI, computed live by the viewer),
+    3 = RGB; default "true colour" when bands are named red, green and blue;
+  - `read(..., band=)`, `describe()`, `validate()`, recipes, `rebuild_layer` and `rebuild` cover band layers.
+- **Faster builds**:
+  - each array's shard size suits its size (D30), so a medium file spreads over every core;
+  - shards are written by zarrscape itself (Zarr's own writer holds Python's lock, about 2.5 cores at most);
+  - the scan's blocks are kept for level 0 when the layer fits in memory (2 GB, at most 1/8 of RAM), so the file
+    is read once (D32);
+  - gzip level 1 by default (D31: about 5 x faster than level 6, files 1-3 % bigger);
+  - fewer full-size copies when packing values.
+- **Banner Summit**: Landsat 8 (16 March), NAIP (Sep 2021) and Sentinel-2 (14 March) are band layers with views:
+  true colour, false colour and the snow index (Landsat and Sentinel-2), colour infrared (NAIP). The precomputed
+  snow-index and near-infrared layers are gone. The bundle now includes NAIP's colour file (about 105 MB).
+- Format: every level and precise copy lists its `tiles_per_shard`; band layers list `bands` and `views` (A3).
+
+Speed (two 100 MB float32 GeoTIFFs, 5,000 x 5,000 cells, terrain + one layer, the old and the new code run back
+to back on the laptop, plugged in): **25.9 s before, 7.5 s now (3.45 x)**. Every level and both precise copies
+are identical to the old builder's; the colour-range percentiles (p2, p98) moved in the fourth digit, since they
+come from a sample whose pieces changed. Reopening a store still takes 0.04 s.
+- The 20 GB test: 10.4 min, peak memory 1.45 GB (at WP4: 14 min, 1.71 GB).
+- The real Banner (from the local bundle, Sentinel-2 from AWS): 131 s, 265 MB, `validate()` clean; the snow index
+  from the stored bands is above 0.4 over 97 % (Landsat) and 98 % (Sentinel-2) of the cells, as expected mid-March.
+
+Tests: 332 passed in the whole suite (+2 slow), coverage 99 %. Among them:
+- test_a_five_band_file_keeps_every_band_within_its_own_step;
+- test_single_band_files_at_different_cell_sizes_match_their_own_layers;
+- test_the_viewer_reads_one_bands_tile_from_the_shard_bytes and test_xarray_opens_a_band_level;
+- test_a_band_layer_from_pairs_of_file_and_band_rebuilds_from_its_recipe;
+- test_a_layer_that_fits_in_memory_is_read_once_and_a_bigger_one_twice_with_the_same_result;
+- test_a_worker_stopped_part_way_through_a_shard_leaves_no_half_written_files;
+- test_a_levels_progress_reaches_the_disk_before_its_inputs_are_deleted.
+
+CI: https://github.com/AnantGahlaut/zarrscape/actions/runs/49434377876 and
+https://github.com/AnantGahlaut/zarrscape/actions/runs/49440959877, green on every job.
+
+Review: a fresh reviewer decoded every shard with its own reader written from A3 alone (9 shapes, 2-5 bands, empty
+tiles, multi-piece shards: identical to zarr-python) and killed builds at 5 points (each resume identical), then
+found 9 problems and some nits; all fixed, among them:
+- after a power cut (not a normal crash), lost progress lines could make a resumed build blank parts of a coarser
+  level whose inputs were already deleted: a level's progress now reaches the disk before its inputs go;
+- a band layer took its extent from the first band only, so a later, larger band was cut off;
+- unnamed bands were numbered by position (`bands=[4, 3, 2]` gave "band 1" for file band 4);
+- the giant test scene's levels didn't list `tiles_per_shard` (the WP7 viewer would have tripped on it);
+- `base_kind="bands"` made an invalid base; a view could use one band twice;
+- A3 now says where a normalised difference has no value (a + b <= 0).
+Left as they are: `validate()` still samples 5 shards per array; a reprojected layer's precise copy can differ from
+an older build by about 1e-11 (GDAL's results depend slightly on the block size).
+
+Answered today: Q2 (trusted publishing to PyPI), Q5 (grids compare cells only), Q6 (keep all four), Q7 (the Banner
+bundle goes on zarrscape's own release, tag `banner-summit-data-v1`, at WP12).
+
+Try it:
+`.venv\Scripts\python -c "import zarrscape.examples as ex; s = ex.banner_summit('banner.zarr', data_folder='<bundle folder>'); print(s.describe())"`
