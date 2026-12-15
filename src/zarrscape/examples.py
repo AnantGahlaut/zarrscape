@@ -34,7 +34,7 @@ from zarrscape.grid import Grid
 from zarrscape.pyramid import NO_DATA, TILE_SIZE, level_shapes, pack
 from zarrscape.readers import open_file
 from zarrscape.server import Document, Server, bytes_document
-from zarrscape.store import DESCRIPTION_FILE, FORMAT_VERSION, Store
+from zarrscape.store import DESCRIPTION_FILE, FORMAT_VERSION, Store, lonlat_table
 
 # the synthetic site: made up, at real UTM 11N coordinates in the mountains of central Idaho
 SYNTHETIC_CRS = 32611
@@ -68,7 +68,9 @@ def synthetic(path: str | Path, *, overwrite: bool = False, workers: int | None 
 
     Layers: ``base`` (terrain), ``snow`` on three dates (deeper higher up and on north-facing slopes, growing
     through the season), ``model`` (a smoother, slightly biased model of the March snow), ``model_error`` (model -
-    observed) and ``landcover`` (5 classes). The terrain and the March snow keep full-precision copies (PLAN D26).
+    observed), ``landcover`` (5 classes) and ``image`` (a made-up 4-band satellite image of March at 10 m: red,
+    green, blue and near-infrared, with the views "true colour" and "vegetation index"). The terrain and the March
+    snow keep full-precision copies (PLAN D26).
 
     Parameters
     ----------
@@ -152,7 +154,54 @@ def synthetic(path: str | Path, *, overwrite: bool = False, workers: int | None 
         precise=False,
         workers=workers,
     )
+    image_grid = Grid(SYNTHETIC_CRS, (IMAGE_CELL, 0.0, left, 0.0, -IMAGE_CELL, top), (IMAGE_CELLS, IMAGE_CELLS))
+    store.add_layer(
+        "image",
+        [(band, image_grid) for band in _satellite_image(land_cover, march)],
+        kind="bands",
+        resolution="native",  # kept at its own 10 m cells (the terrain is 2 m)
+        band_names=["red", "green", "blue", "nir"],
+        views={"true colour": ["red", "green", "blue"], "vegetation index": ["nir", "red"]},
+        units="reflectance",
+        precision=0.001,
+        label="Satellite image (made up)",
+        workers=workers,
+    )
     return store
+
+
+# what each land-cover class reflects in red, green, blue and near-infrared (made up, roughly like real surfaces),
+# and snow, which covers them as it deepens
+CLASS_REFLECTANCE = {
+    1: (0.05, 0.08, 0.15, 0.02),  # water
+    2: (0.20, 0.30, 0.12, 0.45),  # meadow
+    3: (0.25, 0.24, 0.15, 0.30),  # shrub
+    4: (0.05, 0.10, 0.05, 0.35),  # forest
+    5: (0.35, 0.33, 0.30, 0.38),  # rock
+}
+SNOW_REFLECTANCE = (0.85, 0.87, 0.90, 0.75)
+SNOW_COVERS_AT = 0.3  # metres of snow that hide the ground completely
+IMAGE_CELL = 10.0  # the made-up image is at 10 m, like a Sentinel-2 image
+IMAGE_CELLS = int(SYNTHETIC_CELLS * SYNTHETIC_CELL / IMAGE_CELL)  # per side
+
+
+def _satellite_image(land_cover: NDArray[np.uint8], snow: NDArray[np.float32]) -> list[NDArray[np.float32]]:
+    """Make a 4-band 10 m image (red, green, blue, near-infrared reflectance) from the land cover and March snow.
+
+    Each 10 m cell is the mean of the 2 m cells under it.
+    """
+    texture = np.random.default_rng(SYNTHETIC_SEED + 1).normal(1.0, 0.04, land_cover.shape)  # its own seed
+    covered = np.clip(np.nan_to_num(snow) / SNOW_COVERS_AT, 0.0, 1.0)
+    bands = []
+    for band in range(4):
+        ground = np.zeros(land_cover.shape)
+        for value, reflectance in CLASS_REFLECTANCE.items():
+            ground[land_cover == value] = reflectance[band]
+        mixed = np.clip((ground * (1 - covered) + SNOW_REFLECTANCE[band] * covered) * texture, 0.0, 1.0)
+        group = round(IMAGE_CELL / SYNTHETIC_CELL)
+        coarse = mixed.reshape(IMAGE_CELLS, group, IMAGE_CELLS, group).mean(axis=(1, 3))
+        bands.append(_to_grain(coarse))
+    return bands
 
 
 def _synthetic_terrain(random: np.random.Generator) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
@@ -519,7 +568,12 @@ class GiantScene:
             "build": "giant-scene",
             "title": "Giant test scene (1,000 km at 1 cm, made on request)",
             "crs": {"epsg": grid_json["epsg"], "wkt": grid_json["crs_wkt"]},
-            "base": {"transform": list(self.grid.transform), "shape": list(self.grid.shape), "grid": grid_json},
+            "base": {
+                "transform": list(self.grid.transform),
+                "shape": list(self.grid.shape),
+                "grid": grid_json,
+                "lonlat": lonlat_table(self.grid),
+            },
             "ground": "base",
             "tile_size": TILE_SIZE,
             "tiles_per_shard": GIANT_TILES_PER_SHARD,

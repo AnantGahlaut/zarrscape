@@ -35,7 +35,7 @@ def test_the_synthetic_site_builds_quickly_small_and_valid(site):
     assert store.grid.crs.to_epsg() == 32611
     assert store.ground == "base"
     keys = [layer["key"] for layer in store.layers]
-    assert keys == ["base", *(f"snow@{day}" for day in SYNTHETIC_DATES), "model", "model_error", "landcover"]
+    assert keys == ["base", *(f"snow@{day}" for day in SYNTHETIC_DATES), "model", "model_error", "landcover", "image"]
     kinds = {layer["key"]: layer["kind"] for layer in store.layers}
     assert kinds["model_error"] == "difference" and kinds["landcover"] == "categorical"
     precise = {layer["key"] for layer in store.layers if layer["precise"] is not None}
@@ -235,3 +235,24 @@ def test_the_synthetic_lake_is_flat_with_a_gentle_shore_and_no_walls():
     near = np.hypot(row_numbers - rows.mean(), col_numbers - cols.mean()) * 2.0 < examples.LAKE_RADII[1]
     assert (terrain[near & ~water] >= lake_level).all()  # the ground only goes up from the water
     assert math.degrees(slope.max()) < 60  # nowhere a wall
+
+
+def test_the_synthetic_image_is_white_under_deep_snow_and_green_in_its_forests(site):
+    store, _ = site
+    image = next(layer for layer in store.layers if layer["key"] == "image")
+    assert [band["name"] for band in image["bands"]] == ["red", "green", "blue", "nir"]
+    assert set(image["views"]) == {"true colour", "vegetation index"}
+    assert image["levels"][0]["cell"] == 10.0  # kept at its own cells, coarser than the 2 m terrain
+    red, green, blue, nir = store.read("image")
+
+    def per_image_cell(values):  # the 2 m cells under each 10 m cell (5 x 5 of them)
+        return np.asarray(values, dtype=float).reshape(400, 5, 400, 5)
+
+    march = np.nan_to_num(per_image_cell(store.read(f"snow@{SYNTHETIC_DATES[-1]}")))
+    deep = march.min(axis=(1, 3)) > 0.5
+    assert deep.any() and np.nanmean(red[deep]) > 0.7 and np.nanmean(blue[deep]) > 0.7  # snow looks white
+    land = per_image_cell(store.read("landcover"))
+    bare_forest = (land == 4).all(axis=(1, 3)) & (march.max(axis=(1, 3)) == 0)
+    if bare_forest.any():
+        vegetation = (nir - red) / (nir + red)
+        assert np.nanmean(vegetation[bare_forest]) > 0.5  # forest without snow: a high vegetation index

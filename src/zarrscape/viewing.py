@@ -40,6 +40,7 @@ CLOSED_AFTER = 5.0  # seconds without any viewer page before the view counts as 
 START_TIMEOUT = 30.0  # seconds a browser that has already ended gets for its page to appear (it may have handed off)
 PROFILE_LOCK = "zarrscape-window.lock"  # held by zarrscape while a window uses the profile
 SHADINGS = ("soft", "strong", "flat", "sun")
+MAX_MAPS = 4  # linked maps at once
 # app-mode browsers, best first: Windows (under Program Files or the user's local programs), macOS (.app bundles),
 # then commands on Linux (and anywhere else)
 WINDOWS_BROWSERS = (
@@ -71,11 +72,17 @@ def view(
     store: Any,
     *,
     layer: str | None = None,
+    layers: list[str] | None = None,
     shading: str | None = None,
     sun: tuple[float, float] | None = None,
     light: float | None = None,
     exaggeration: float | None = None,
     resolution: float | None = None,
+    menu: bool | None = None,
+    legend: bool = True,
+    info: bool = True,
+    scale: bool = True,
+    north: bool = True,
     window: str = "app",
     inline: bool = False,
     port: int | None = None,
@@ -93,6 +100,9 @@ def view(
         The layer draped on the terrain: its name (the latest date of a layer with dates), ``"name@YYYY-MM-DD"``, or
         ``"name:view"`` for a band layer's view or band (e.g. ``"naip:true colour"``). Default: the first layer
         after the terrain.
+    layers : list of str, optional
+        Up to 4 layers (each as for ``layer``) shown as linked maps that share one camera: side by side, or in a
+        2 x 2 grid. Not together with ``layer``.
     shading : {"soft", "strong", "flat", "sun"}, optional
         "soft" (the default: bright, slight shadows), "strong" (deeper shadows), "flat" (the colours exactly) or
         "sun" (light from ``sun``).
@@ -105,6 +115,10 @@ def view(
         How much heights are stretched; default: more for flatter sites.
     resolution : float, optional
         A forced cell size in metres (finer than the automatic choice costs more tiles; the nearest get it first).
+    menu : bool, optional
+        Show the small layer list; default: only when the store has 2 or more layers besides the terrain.
+    legend, info, scale, north : bool, default True
+        Show each map's colour bar, each map's text (layer, date, cell size), the scale bar, the north arrow.
     window : {"app", "tab"}, default "app"
         "app" opens an app window (Chrome, Edge, Chromium or Brave in app mode), or a tab if none can be started;
         "tab" opens a tab of your default browser.
@@ -142,11 +156,17 @@ def view(
     options = view_options(
         store,
         layer=layer,
+        layers=layers,
         shading=shading,
         sun=sun,
         light=light,
         exaggeration=exaggeration,
         resolution=resolution,
+        menu=menu,
+        legend=legend,
+        info=info,
+        scale=scale,
+        north=north,
     )
     if inline:
         try:
@@ -177,25 +197,39 @@ def view_options(
     store: Any,
     *,
     layer: str | None = None,
+    layers: list[str] | None = None,
     shading: str | None = None,
     sun: tuple[float, float] | None = None,
     light: float | None = None,
     exaggeration: float | None = None,
     resolution: float | None = None,
-) -> dict[str, str]:
+    menu: bool | None = None,
+    legend: bool = True,
+    info: bool = True,
+    scale: bool = True,
+    north: bool = True,
+) -> dict[str, Any]:
     """Check the viewer options against the store and write them as the page's address parts (see :func:`view`).
 
     Raises
     ------
     ValueError
-        For an unknown layer, date or view (naming the choices), an unknown shading, or a number out of range.
+        For an unknown layer, date or view (naming the choices), ``layer`` with ``layers``, more than 4 layers, an
+        unknown shading, or a number out of range.
 
     Examples
     --------
     >>> view_options("https://example.org/site.zarr", shading="sun", sun=(225, 30), light=0.9)
     {'shading': 'sun', 'sun': '225,30', 'light': '0.9'}
     """
-    options: dict[str, str] = {}
+    options: dict[str, Any] = {}
+    if layer is not None and layers is not None:
+        raise ValueError("choose one map with layer=, or linked maps with layers=, not both")
+    if layers is not None:
+        chosen = [layers] if isinstance(layers, str) else list(layers)
+        if not 1 <= len(chosen) <= MAX_MAPS:
+            raise ValueError(f"layers takes 1 to {MAX_MAPS} layers (linked maps); got {len(chosen)}")
+        options["layer"] = [_choose_layer(store, entry) for entry in chosen]
     if layer is not None:
         options["layer"] = _choose_layer(store, layer)
     if shading is not None and shading not in SHADINGS:
@@ -217,6 +251,12 @@ def view_options(
             if not value > 0:
                 raise ValueError(f"{name} must be a positive number; got {value!r}")
             options[name] = f"{float(value):g}"
+    if menu is not None:
+        options["menu"] = "1" if menu else "0"
+    # shown unless asked otherwise: only a "0" goes in the address
+    for name, shown in (("legend", legend), ("info", info), ("scale", scale), ("north", north)):
+        if not shown:
+            options[name] = "0"
     return options
 
 
@@ -248,11 +288,11 @@ def _choose_layer(store: Any, choice: str) -> str:
     return f"{found['key']}:{view_name}"
 
 
-def _address(server: Server, options: dict[str, str]) -> str:
-    """Give the viewer's address with the options added."""
+def _address(server: Server, options: dict[str, Any]) -> str:
+    """Give the viewer's address with the options added (linked maps: one ``layer=`` part per map)."""
     if not options:
         return server.view_url
-    return server.view_url + "&" + urllib.parse.urlencode(options, quote_via=urllib.parse.quote)
+    return server.view_url + "&" + urllib.parse.urlencode(options, doseq=True, quote_via=urllib.parse.quote)
 
 
 def find_app_browser() -> Path | None:

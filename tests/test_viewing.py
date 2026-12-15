@@ -370,3 +370,23 @@ def test_what_to_show_is_chosen_in_code_and_checked_against_the_store(store, tab
     ):
         with pytest.raises(ValueError, match=message):
             view(store.path, window="tab", block=False, **options)
+
+
+def test_linked_maps_and_what_the_screen_shows_are_chosen_in_code(store, tabs):
+    store.add_layer("snow", np.full((100, 90), 1.0), date="2021-01-01")
+
+    def shown(**options):
+        server = view(store.path, window="tab", block=False, **options)
+        server.close()
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(tabs[-1]).query)
+
+    assert shown(layers=["snow", "base"])["layer"] == ["snow@2021-01-01", "base"]  # one part per linked map
+    chosen = shown(menu=False, legend=False, scale=False)
+    assert chosen["menu"] == ["0"] and chosen["legend"] == ["0"] and chosen["scale"] == ["0"]
+    assert "info" not in chosen and "north" not in chosen  # shown by default: nothing to say
+    assert shown(menu=True)["menu"] == ["1"]
+    with pytest.raises(ValueError, match="not both"):
+        view(store.path, window="tab", block=False, layer="snow", layers=["base"])
+    with pytest.raises(ValueError, match="1 to 4 layers"):
+        view(store.path, window="tab", block=False, layers=["snow"] * 5)
+    assert "lonlat" in store._description["base"]  # the readout's longitude and latitude table

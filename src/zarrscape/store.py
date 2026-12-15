@@ -39,7 +39,7 @@ import google_crc32c
 import numpy as np
 import zarr
 from numpy.typing import NDArray
-from pyproj import CRS
+from pyproj import CRS, Transformer
 from zarr.codecs import GzipCodec
 
 from zarrscape.grid import Grid
@@ -1333,6 +1333,8 @@ class Store:
     def _write_description(self) -> None:
         """Write ``zarrscape.json`` with a new build number (atomically) and refresh Zarr's consolidated metadata."""
         self._description["build"] = _new_build()
+        # longitude and latitude over the base, for the viewer's readout (the browser can't convert coordinates)
+        self._description["base"].setdefault("lonlat", lonlat_table(self._grid))
         # allow_nan=False: NaN isn't JSON, and the viewer's JSON.parse would refuse the whole file
         text = json.dumps(self._description, indent=1, allow_nan=False)
         temporary = self._path / (DESCRIPTION_FILE + ".tmp")
@@ -2032,6 +2034,36 @@ class _BandScan:
         summary["max"] = self.highest if self.valid_cells else None
         summary["valid_fraction"] = self.valid_cells / cells
         return summary
+
+
+LONLAT_POINTS = 17  # the lon/lat table over the base: 17 x 17 points (a site's lon/lat is near linear between them)
+
+
+def lonlat_table(grid: Grid, points: int = LONLAT_POINTS) -> dict[str, Any]:
+    """Longitude and latitude at a regular ``points`` x ``points`` grid over a base, for the viewer's readout.
+
+    The points run from the base's north-west corner to its south-east corner (row by row, north first); the viewer
+    interpolates between them. Degrees, to 8 decimals (about a millimetre).
+
+    Examples
+    --------
+    >>> table = lonlat_table(Grid(32611, (10.0, 0.0, 500000.0, 0.0, -10.0, 4900000.0), (100, 100)), points=2)
+    >>> table["shape"], table["lon"][0], table["lat"][0]
+    ([2, 2], -117.0, 44.25323752)
+    """
+    to_lonlat = Transformer.from_crs(grid.crs, "EPSG:4326", always_xy=True)
+    west, _, _, north = grid.bounds
+    width = grid.shape[1] * grid.cell[0]
+    height = grid.shape[0] * grid.cell[1]
+    steps = np.linspace(0.0, 1.0, points)
+    east = np.tile(west + steps * width, points)
+    northing = np.repeat(north - steps * height, points)
+    lon, lat = to_lonlat.transform(east, northing)
+    return {
+        "shape": [points, points],
+        "lon": [round(float(value), 8) for value in lon],
+        "lat": [round(float(value), 8) for value in lat],
+    }
 
 
 def _add_tiles(

@@ -137,6 +137,9 @@ class Store:
   ]
 }
 ```
+- `base.lonlat` (WP8): longitude and latitude at a 17 x 17 grid of points from the base's north-west corner to its
+  south-east corner (`shape`, then `lon` and `lat`, row by row from the north), for the viewer's readout; written
+  whenever the description is saved.
 - `precise` is null when the layer has no full-precision copy. It is sharded like the display levels (256 x 256 tiles,
   gzip), so the viewer can read one cell's exact value with two range requests.
 - A band layer (`"kind": "bands"`, PLAN D29) has `bands` (each with its own `scale_factor`, `add_offset`, `stats` and
@@ -444,15 +447,16 @@ The screen holds only the picture: the terrain with its layer on a black backgro
 colour bar, a line of text, and (when there is a choice) a small layer list. No panels, buttons or sliders.
 Everything else is chosen in code and passed to the page in its address, so a copied link reopens the same view.
 - **Options** (`zs.view(store, **options)`; `zs.publish()` takes the same in WP10):
-  - `layers`: a layer key, or a list of up to 4 → linked maps with one shared camera (1: the whole screen; 2: left |
-    right in landscape, top / bottom in portrait; 3-4: a 2 x 2 grid). `"name@YYYY-MM-DD"` picks a date (default:
-    the latest); `"name:view"` picks a band layer's view (default: its first view, else its first band). Default:
-    the first layer after the ground (the ground's own colours if there is none).
+  - `layer`: the layer of one map; `layers`: a list of up to 4 → linked maps with one shared camera (2: left |
+    right in landscape, top / bottom in portrait; 3-4: a 2 x 2 grid); not both. `"name"` alone is its latest date,
+    `"name@YYYY-MM-DD"` picks a date, `"name:view"` a band layer's view or band (default: its first view, else its
+    first band). Default: the first layer after the ground (the ground's own colours if there is none). In the
+    address: one `layer=` part per map.
   - `shading`: "soft" (default: bright, slight shadows), "strong" (hillshade with deeper shadows), "flat" (the
     layer's colours exactly), "sun" (light from `sun=(direction°, height°)` with strength `light=0-1`).
   - `menu`: None (default: on when 2+ layers can be draped, not counting the ground), True or False.
-  - `legend` (default True), `info` (default True), `exaggeration` ("auto" from the relief, or a number),
-    `resolution` ("auto", or a forced cell size, WP7).
+  - `legend`, `info`, `scale`, `north` (each default True; only a `=0` goes in the address), `exaggeration`
+    ("auto" from the relief, or a number), `resolution` (a forced cell size, WP7), `sun` / `light` (shading "sun").
   - Python checks every option against the store before opening (an unknown layer, date or view is a `ValueError`
     naming the choices).
 - **Layer list** (top-right, compact): one entry per layer, per date and per band view; picking one drapes it on
@@ -462,11 +466,13 @@ Everything else is chosen in code and passed to the page in its address, so a co
 - **Text** (bottom-right of each map): "Label · date · 3 m" when colour and terrain have the same cell size,
   "Label · date · colour 30 m · terrain 3 m" when they differ, "(forced)" with a forced resolution.
 - **Tap or click a cell:** a small label with its exact value (the precise copy: two range requests; the display
-  value when there is none), units and longitude / latitude, fading after a few seconds. A band layer shows every
+  value when there is none), units, and latitude / longitude (interpolated from `base.lonlat`; map coordinates for a
+  store without it), fading after a few seconds. A band layer shows every
   band's value and the view's computed value.
 - **Scale bar and north arrow** (requested 2026-12-15): a small length reference that updates with the zoom, in
-  round numbers (1 cm, 5 m, 10 km, ...), and an arrow pointing north that turns with the camera; next to the colour
-  bar; `scale=False` / `north=False` in code hide them.
+  round numbers (1 cm, 5 m, 10 km, ...), and an arrow pointing north that turns with the camera; one of each for the
+  whole screen (linked maps share the camera); `scale=False` / `north=False` in code hide them. Each linked map has
+  its own colour bar and text.
 - **Hidden keys:** M (layer list on / off), R (reset the view), F (full screen), + / - (height exaggeration).
 - **Band layers:** an RGB view stretches each band over its `range` (p2-p98 by default); a normalised difference
   (a - b) / (a + b) is computed in the shader, clipped to -1..1, with no value where a band is missing or a + b <= 0.
