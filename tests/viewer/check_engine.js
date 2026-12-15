@@ -16,11 +16,12 @@ const CAMERA_PATH = async (spec) => {
   }
   const engine = window.__zarrscape;
   const camera = engine.camera;
+  // wait for every tile to arrive (without forcing redraws: the engine draws when a tile comes)
   const waitReady = async (limitMs) => {
     const started = performance.now();
+    engine.dirty = true;
     while (performance.now() - started < limitMs) {
-      engine.dirty = true;
-      await nextFrame();
+      await sleep(100);
       if (engine.stats.ready) return true;
     }
     return false;

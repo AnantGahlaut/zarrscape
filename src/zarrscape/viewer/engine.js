@@ -181,10 +181,8 @@ export class Engine {
       deepest = Math.max(deepest, patch.depth);
     }
     gl.bindVertexArray(null);
-    // keep drawing while tiles are still coming
-    if (this.inFlight.size > 0 || drawn.length < chosen.length) {
-      this.dirty = true;
-    }
+    // no redrawing while nothing changes: each tile that arrives (or fails) asks for the next frame itself, so the
+    // computer isn't kept busy drawing the same picture while tiles load
     const stats = this.stats;
     stats.drawn = drawn.length;
     stats.chosen = chosen.length;
