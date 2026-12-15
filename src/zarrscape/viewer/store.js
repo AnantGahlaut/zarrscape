@@ -1,0 +1,163 @@
+// Reading a zarrscape store over HTTP, the way the viewer does (TASKS.md A3): zarrscape.json first, then each
+// shard's index once (a request for its last bytes), then single tiles by byte range, unzipped in the browser.
+// Runs in browsers and in Node (both have fetch and DecompressionStream), so the checks can test it directly.
+
+export const TILE_SIZE = 256;
+export const NO_DATA = -32768;
+const INDEX_ENTRY_BYTES = 16; // per tile: offset and length, two little-endian 64-bit numbers
+const CHECKSUM_BYTES = 4; // the index's crc32c, after the entries
+const EMPTY_WORD = 0xffffffff; // an empty tile's offset and length are 2^64 - 1: every 32-bit half is all ones
+
+/** A store's description and tiles, read over HTTP. */
+export class StoreReader {
+  /**
+   * @param {string} url the store's address (its folder, ending in "/" or not)
+   * @param {object} [options]
+   * @param {number} [options.maxShardIndexes] how many shard indexes to keep (the oldest are dropped first)
+   * @param {typeof fetch} [options.fetchFunction] the fetch to use (tests pass their own)
+   */
+  constructor(url, { maxShardIndexes = 1024, fetchFunction = globalThis.fetch.bind(globalThis) } = {}) {
+    this.url = url.endsWith("/") ? url : url + "/";
+    this.fetchFunction = fetchFunction;
+    this.maxShardIndexes = maxShardIndexes;
+    this.shardIndexes = new Map(); // shard address -> its index (or a promise of it), most recently used last
+    this.description = null;
+    this.requests = 0;
+    this.bytes = 0;
+  }
+
+  /** Read zarrscape.json (never from a cache: a rebuilt store must be seen at once). */
+  async open() {
+    const response = await this.fetchFunction(this.url + "zarrscape.json", { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error(`no zarrscape store at ${this.url} (zarrscape.json: HTTP ${response.status})`);
+    }
+    this.description = await response.json();
+    this.requests += 1;
+    return this.description;
+  }
+
+  /** The layer with this key. */
+  layer(key) {
+    const found = this.description.layers.find((layer) => layer.key === key);
+    if (!found) {
+      throw new Error(`the store has no layer ${key}`);
+    }
+    return found;
+  }
+
+  /** The address of a file in the store, tagged with the store's build so an older copy is never reused. */
+  address(path) {
+    return `${this.url}${path}?v=${encodeURIComponent(this.description.build)}`;
+  }
+
+  /**
+   * Read one tile: 256 x 256 int16 codes (row by row), or null when the tile holds no data.
+   * @param {object} level a level entry of the layer (path, shape, tiles_per_shard)
+   * @param {number} row the tile's row in the level
+   * @param {number} col the tile's column in the level
+   * @param {number|null} [band] the band of a band layer (null for one-band layers)
+   * @param {AbortSignal} [signal] to cancel a tile no longer wanted
+   */
+  async tile(level, row, col, band = null, signal = undefined) {
+    const tilesPerShard = level.tiles_per_shard;
+    const shardRow = Math.floor(row / tilesPerShard);
+    const shardCol = Math.floor(col / tilesPerShard);
+    const bandPart = band === null ? "" : `${band}/`;
+    const shardPath = `${level.path}/c/${bandPart}${shardRow}/${shardCol}`;
+    const index = await this.shardIndex(shardPath, tilesPerShard, signal);
+    if (index === null) {
+      return null; // no shard file: no data anywhere in it
+    }
+    const entry = ((row % tilesPerShard) * tilesPerShard + (col % tilesPerShard)) * 4;
+    const offsetLow = index[entry];
+    const offsetHigh = index[entry + 1];
+    const lengthLow = index[entry + 2];
+    const lengthHigh = index[entry + 3];
+    if (offsetLow === EMPTY_WORD && offsetHigh === EMPTY_WORD && lengthLow === EMPTY_WORD && lengthHigh === EMPTY_WORD) {
+      return null; // an empty tile: no data
+    }
+    const offset = offsetHigh * 2 ** 32 + offsetLow;
+    const length = lengthHigh * 2 ** 32 + lengthLow;
+    const response = await this.fetchFunction(this.address(shardPath), {
+      headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+      signal,
+    });
+    if (response.status !== 206 && response.status !== 200) {
+      throw new Error(`tile ${shardPath} (${row}, ${col}): HTTP ${response.status}`);
+    }
+    const compressed = await response.arrayBuffer();
+    this.requests += 1;
+    this.bytes += compressed.byteLength;
+    const unzipped = await new Response(
+      new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip")),
+    ).arrayBuffer();
+    return new Int16Array(unzipped); // the tiles are little-endian, as every browser's typed arrays are
+  }
+
+  /**
+   * A shard's index as 32-bit words (offset low, offset high, length low, length high per tile), or null when the
+   * shard doesn't exist. Read once (a request for the shard's last bytes) and kept.
+   */
+  async shardIndex(shardPath, tilesPerShard, signal = undefined) {
+    const kept = this.shardIndexes.get(shardPath);
+    if (kept !== undefined) {
+      this.shardIndexes.delete(shardPath); // most recently used goes last
+      this.shardIndexes.set(shardPath, kept);
+      return kept;
+    }
+    const reading = this.readShardIndex(shardPath, tilesPerShard, signal);
+    this.shardIndexes.set(shardPath, reading);
+    try {
+      const index = await reading;
+      if (this.shardIndexes.get(shardPath) === reading) {
+        this.shardIndexes.set(shardPath, index);
+      }
+      this.forgetOldIndexes();
+      return index;
+    } catch (error) {
+      this.shardIndexes.delete(shardPath); // a cancelled or failed read is tried again next time
+      throw error;
+    }
+  }
+
+  async readShardIndex(shardPath, tilesPerShard, signal) {
+    const indexBytes = tilesPerShard * tilesPerShard * INDEX_ENTRY_BYTES + CHECKSUM_BYTES;
+    const response = await this.fetchFunction(this.address(shardPath), {
+      headers: { Range: `bytes=-${indexBytes}` },
+      signal,
+    });
+    this.requests += 1;
+    if (response.status === 404) {
+      return null;
+    }
+    if (response.status !== 206 && response.status !== 200) {
+      throw new Error(`shard ${shardPath}: HTTP ${response.status}`);
+    }
+    const buffer = await response.arrayBuffer();
+    this.bytes += buffer.byteLength;
+    // a server that ignores the range sends the whole shard: the index is still its last bytes
+    const start = buffer.byteLength - indexBytes;
+    if (start < 0) {
+      throw new Error(`shard ${shardPath}: ${buffer.byteLength} bytes, too short for its index`);
+    }
+    return new Uint32Array(buffer.slice(start, start + indexBytes - CHECKSUM_BYTES));
+  }
+
+  forgetOldIndexes() {
+    while (this.shardIndexes.size > this.maxShardIndexes) {
+      const oldest = this.shardIndexes.keys().next().value;
+      this.shardIndexes.delete(oldest);
+    }
+  }
+}
+
+/** Turn a tile's codes into values: code x scale + offset, NaN for no data (-32768) and the reserved -32767. */
+export function decode(codes, scaleFactor, addOffset) {
+  const values = new Float64Array(codes.length);
+  for (let index = 0; index < codes.length; index++) {
+    const code = codes[index];
+    values[index] = code <= NO_DATA + 1 ? NaN : code * scaleFactor + addOffset;
+  }
+  return values;
+}

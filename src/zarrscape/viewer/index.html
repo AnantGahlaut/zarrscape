@@ -2,55 +2,22 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>zarrscape</title>
+<link rel="icon" href="data:,">
 <style>
-  body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem; color: #222; }
-  table { border-collapse: collapse; }
-  td, th { padding: 0.2rem 0.8rem; border-bottom: 1px solid #ddd; text-align: left; }
-  .note { color: #666; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #view { display: block; width: 100%; height: 100%; touch-action: none; }
+  .note { position: absolute; font: 12px/1.4 system-ui, sans-serif; color: #bbb; background: rgba(0, 0, 0, 0.55);
+          padding: 4px 8px; border-radius: 4px; }
+  #stats { left: 8px; top: 8px; }
+  #error { left: 50%; top: 50%; transform: translate(-50%, -50%); color: #f0a0a0; max-width: 80%; }
 </style>
 </head>
 <body>
-<!-- A placeholder until the 3D viewer is built (TASKS.md WP7, WP8): it reads the store's description and lists its
-     layers, so serving a store can be checked end to end. -->
-<h1 id="title">zarrscape</h1>
-<p class="note">The 3D viewer is coming in the next work packages; this page lists the store's layers.</p>
-<p id="status">Reading the store…</p>
-<table id="layers" hidden>
-  <thead><tr><th>Layer</th><th>Kind</th><th>Cells (m)</th><th>Levels</th></tr></thead>
-  <tbody></tbody>
-</table>
-<script type="module">
-  // tell zarrscape this page is open: it stops its local server once every viewer page is closed
-  if (["127.0.0.1", "localhost"].includes(location.hostname)) new EventSource("/_zarrscape/presence");
-  const store = new URLSearchParams(location.search).get("store");
-  const status = document.getElementById("status");
-  if (!store) {
-    status.textContent = "No store given: open this page as …/?store=<the store's address>.";
-  } else {
-    const base = store.endsWith("/") ? store : store + "/";
-    try {
-      const response = await fetch(new URL("zarrscape.json", base));
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const description = await response.json();
-      document.getElementById("title").textContent = description.title || "zarrscape";
-      document.title = `${description.title || "store"} · zarrscape`;
-      const rows = document.querySelector("#layers tbody");
-      for (const layer of description.layers) {
-        const cells = layer.levels.map((level) => level.cell);
-        const row = rows.insertRow();
-        for (const text of [layer.key, layer.kind, `${cells[0]} to ${cells[cells.length - 1]}`, cells.length]) {
-          row.insertCell().textContent = text;
-        }
-      }
-      document.getElementById("layers").hidden = false;
-      status.textContent = `${description.layers.length} layers from ${base}`;
-      status.dataset.ready = "true";
-    } catch (error) {
-      status.textContent = `Couldn't read ${base}zarrscape.json (${error.message}).`;
-    }
-  }
-</script>
+<canvas id="view"></canvas>
+<div id="stats" class="note" hidden></div>
+<div id="error" class="note" hidden></div>
+<script type="module" src="main.js"></script>
 </body>
 </html>

@@ -305,11 +305,11 @@ def test_a_profile_a_browser_has_open_is_skipped_and_a_stale_lock_is_cleared(cac
         assert not view_module._browser_has_it(first) and not os.path.lexists(singleton)
 
 
-def test_the_viewer_page_reads_the_store_in_a_real_browser(store, tmp_path):
+def test_a_real_browser_opens_the_served_viewer_and_reads_the_store(store, tmp_path):
+    # drawing itself is checked in Chrome by tests/viewer/check_engine.js (CI's viewer job)
     browser = find_app_browser()
     if browser is None:
         pytest.skip("no Chrome, Edge, Chromium or Brave on this machine")
-    store.add_layer("snow", np.full((100, 90), 1.5), date="2021-03-15")
     server = serve(store)
     asked = []
     find = server._http.find
@@ -318,25 +318,21 @@ def test_the_viewer_page_reads_the_store_in_a_real_browser(store, tmp_path):
         [
             str(browser),
             "--headless=new",
-            "--disable-gpu",
+            "--enable-unsafe-swiftshader",  # software WebGL where there is no GPU
             f"--user-data-dir={tmp_path / 'profile'}",
-            "--virtual-time-budget=10000",  # print the page once it has nothing more to load
+            "--virtual-time-budget=10000",
             "--dump-dom",
             server.view_url,
         ],
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console window on Windows
     )
     try:
-        # the page opens its presence connection and reads the store's description
+        # the page and its code load, it opens its presence connection and reads the store's description
         assert wait_until(lambda: server.ever_viewed and "store/zarrscape.json" in asked, seconds=60)
-        time.sleep(1.0)  # time to show the layers
-        server.close()  # its presence connection ends, so the page has nothing more to load and is printed
-        page, _ = chrome.communicate(timeout=60)
     finally:
-        chrome.kill()
         server.close()
-    assert 'data-ready="true"' in page, page[-2000:]
-    assert ">snow@2021-03-15<" in page and ">base<" in page
+        chrome.kill()
+        chrome.wait(timeout=30)
+    assert "" in asked and "main.js" in asked and "engine.js" in asked  # the page, and its modules

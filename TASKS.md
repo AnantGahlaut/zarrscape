@@ -422,8 +422,7 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
 - **Smoothness:** at most ~8 ms of mesh building per frame (the AGU fix), fewer pixels while moving, and an fps
   counter shown only when asked for in code (`stats=True`).
 - **Looks (PLAN D34):** shading "soft" (default: bright, slight shadows), "strong", "flat" and "sun" (direction,
-  height and strength set in code); background black or a drawn galaxy (stars and a faint Milky Way band, fixed in
-  the sky); terrain drawn from the ground layer, the chosen layer's colours draped on it.
+  height and strength set in code); a black background; terrain drawn from the ground layer, the chosen layer's colours draped on it.
 - **Forced resolution** (set in code, `resolution=`):
   - Python estimates the tiles needed for the whole store at that cell size and warns when it is a lot
     ("needs 39,000 tiles ≈ 5 GB");
@@ -441,7 +440,7 @@ Reference for camera, touch, shaders, mesh building and the time-budgeted mesh w
   - The same check on the synthetic store also passes.
 
 ### WP8. Viewer interface: minimal, set up in code (PLAN D34)
-The screen holds only the picture: the terrain with its layer on a black background (or a drawn galaxy), a small
+The screen holds only the picture: the terrain with its layer on a black background, a small
 colour bar, a line of text, and (when there is a choice) a small layer list. No panels, buttons or sliders.
 Everything else is chosen in code and passed to the page in its address, so a copied link reopens the same view.
 - **Options** (`zs.view(store, **options)`; `zs.publish()` takes the same in WP10):
@@ -451,8 +450,6 @@ Everything else is chosen in code and passed to the page in its address, so a co
     the first layer after the ground (the ground's own colours if there is none).
   - `shading`: "soft" (default: bright, slight shadows), "strong" (hillshade with deeper shadows), "flat" (the
     layer's colours exactly), "sun" (light from `sun=(direction°, height°)` with strength `light=0-1`).
-  - `background`: "black" (default) or "galaxy" (stars and a faint Milky Way band drawn by the viewer, fixed in the
-    sky as the camera turns; no image files).
   - `menu`: None (default: on when 2+ layers can be draped, not counting the ground), True or False.
   - `legend` (default True), `info` (default True), `exaggeration` ("auto" from the relief, or a number),
     `resolution` ("auto", or a forced cell size, WP7).
@@ -478,8 +475,7 @@ Everything else is chosen in code and passed to the page in its address, so a co
   - the colour bar shows the layer's values and units, and the 5 land-cover classes by name;
   - the text shows one cell size when colour and terrain match, both when they differ;
   - the layer list is off with one drapeable layer and on with more; M toggles it; picking an entry drapes it;
-  - the shading styles differ ("flat" shows the colours exactly; moving the sun moves the shaded side), and the
-    galaxy draws stars where black draws none;
+  - the shading styles differ ("flat" shows the colours exactly; moving the sun moves the shaded side);
   - tapping a cell shows its exact float64 value (it matches the source to all digits);
   - the band layer draws in true colour and as a normalised difference, and tapping a cell shows the same
     (a - b) / (a + b) as Python computes from `store.read(key, band=...)`;
