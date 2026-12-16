@@ -127,7 +127,8 @@ const EDGE = `async () => {
   return { ready, columns, below, covered: coverage(shot.data) };
 }`;
 
-// the colour change across the patches' edges (every 256 m) vs across lines 8 m inside them, seen from a camera
+// the colour change across the patches' edges (every 256 m) vs across lines 8 m inside them, seen from a camera; only
+// where both pixels show the ground they were meant to (not where nearer terrain hides it)
 const SEAMS = `async (view) => {
   ${PAGE_HELPERS}
   const engine = await waitEngine();
@@ -156,7 +157,12 @@ const SEAMS = `async (view) => {
       const sideEast = east + sign * step * normal[0];
       const sideSouth = south + sign * step * normal[1];
       const height = engine.groundY(sideEast, sideSouth);
-      return height === null ? null : engine.screenPoint([sideEast, height, sideSouth]);
+      if (height === null) return null;
+      const point = engine.screenPoint([sideEast, height, sideSouth]);
+      // the pixel must show that ground, not nearer terrain hiding it (across such an edge two surfaces differ)
+      const shown = point && engine.pick(...point);
+      const apart = shown?.onGround ? Math.hypot(shown.point[0] - sideEast, shown.point[2] - sideSouth) : Infinity;
+      return apart <= 2 * step ? point : null;
     });
     if (!sides.every(inView)) return null;
     const [a, b] = sides.map((point) => shot.at(...point));

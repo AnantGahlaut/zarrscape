@@ -140,7 +140,10 @@ async function checkScene(chrome, name, url, spec, problems) {
     if (result.closeCovered < 0.97) fail(`the close-up covers only ${(result.closeCovered * 100).toFixed(0)} % of the picture`);
     if (result.deepest !== result.maxDepth) fail(`the deepest patch drawn is ${result.deepest}, not the finest (${result.maxDepth})`);
     if (Math.abs(result.cell - spec.finestCell) > spec.finestCell * 1e-9) fail(`the drawn cells are ${result.cell} m, not ${spec.finestCell} m`);
-    if (result.mostFetches > 3) fail(`one tile was fetched ${result.mostFetches} times (tiles are fetched over and over)`);
+    // a tile fetched over and over (hundreds of times) is a bug; a few repeats are tiles that left the view and came
+    // back, more of them under software rendering, where the scripted zoom lasts minutes
+    const mostFetchesAllowed = result.software ? 8 : 3;
+    if (result.mostFetches > mostFetchesAllowed) fail(`one tile was fetched ${result.mostFetches} times (tiles are fetched over and over)`);
     if (!result.software && result.slowestRender > 100) fail(`a frame took ${result.slowestRender.toFixed(0)} ms to draw (over 100 ms)`);
     if (!result.software && result.slowestFrameGap > 100) fail(`frames came ${result.slowestFrameGap.toFixed(0)} ms apart (over 100 ms)`);
     if (result.engineErrors.length) fail(`engine errors: ${result.engineErrors.slice(0, 3).join(" | ")}`);
