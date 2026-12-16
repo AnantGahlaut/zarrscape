@@ -41,6 +41,9 @@ START_TIMEOUT = 30.0  # seconds a browser that has already ended gets for its pa
 PROFILE_LOCK = "zarrscape-window.lock"  # held by zarrscape while a window uses the profile
 SHADINGS = ("soft", "strong", "flat", "sun")
 MAX_MAPS = 4  # linked maps at once
+TILES = 512  # tiles the viewer holds on the GPU by default (each 256 x 256 int16: 128 KiB)
+TILES_RANGE = (64, 2048)  # what tiles= may be (WebGL2 guarantees fewer; the viewer uses what the GPU allows)
+TILE_BYTES = 256 * 256 * 2
 # app-mode browsers, best first: Windows (under Program Files or the user's local programs), macOS (.app bundles),
 # then commands on Linux (and anywhere else)
 WINDOWS_BROWSERS = (
@@ -78,6 +81,7 @@ def view(
     light: float | None = None,
     exaggeration: float | None = None,
     resolution: float | None = None,
+    tiles: int | None = None,
     menu: bool | None = None,
     legend: bool = True,
     info: bool = True,
@@ -114,7 +118,11 @@ def view(
     exaggeration : float, optional
         How much heights are stretched; default: more for flatter sites.
     resolution : float, optional
-        A forced cell size in metres (finer than the automatic choice costs more tiles; the nearest get it first).
+        A forced cell size in metres. The nearest tiles get it first, as many as the viewer holds (``tiles``); the
+        rest are coarser. A warning says how many tiles the whole store needs at that size when it's more.
+    tiles : int, optional
+        How many tiles the viewer holds on the GPU, 64 to 2048 (default 512, 64 MiB; each tile takes 128 KiB). More
+        lets a forced ``resolution`` reach further; the viewer uses at most what the GPU allows.
     menu : bool, optional
         Show the small layer list; default: only when the store has 2 or more layers besides the terrain.
     legend, info, scale, north : bool, default True
@@ -162,6 +170,7 @@ def view(
         light=light,
         exaggeration=exaggeration,
         resolution=resolution,
+        tiles=tiles,
         menu=menu,
         legend=legend,
         info=info,
@@ -203,6 +212,7 @@ def view_options(
     light: float | None = None,
     exaggeration: float | None = None,
     resolution: float | None = None,
+    tiles: int | None = None,
     menu: bool | None = None,
     legend: bool = True,
     info: bool = True,
@@ -216,6 +226,11 @@ def view_options(
     ValueError
         For an unknown layer, date or view (naming the choices), ``layer`` with ``layers``, more than 4 layers, an
         unknown shading, or a number out of range.
+
+    Warns
+    -----
+    UserWarning
+        When a forced ``resolution`` needs more tiles for the whole store than the viewer holds.
 
     Examples
     --------
@@ -251,6 +266,12 @@ def view_options(
             if not value > 0:
                 raise ValueError(f"{name} must be a positive number; got {value!r}")
             options[name] = f"{float(value):g}"
+    if tiles is not None:
+        if isinstance(tiles, bool) or not isinstance(tiles, int) or not TILES_RANGE[0] <= tiles <= TILES_RANGE[1]:
+            raise ValueError(f"tiles must be a whole number from {TILES_RANGE[0]} to {TILES_RANGE[1]}; got {tiles!r}")
+        options["tiles"] = str(tiles)
+    if resolution is not None and not (isinstance(store, str) and "://" in store):
+        _warn_if_many_tiles(store, options.get("layer"), float(resolution), tiles or TILES)
     if menu is not None:
         options["menu"] = "1" if menu else "0"
     # shown unless asked otherwise: only a "0" goes in the address
@@ -258,6 +279,70 @@ def view_options(
         if not shown:
             options[name] = "0"
     return options
+
+
+def tiles_needed(store: Any, layers: str | list[str] | None, cell: float) -> int:
+    """How many tiles the whole store needs at a cell size: the ground's and each map's colour bands' (an estimate).
+
+    Each layer uses its coarsest level that is at least as fine as ``cell`` (its finest if none is).
+
+    Examples
+    --------
+    >>> import tempfile
+    >>> import numpy as np
+    >>> from zarrscape.grid import Grid
+    >>> grid = Grid(32611, (1.0, 0.0, 600000.0, 0.0, -1.0, 5000000.0), (1000, 1000))
+    >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", base=(np.zeros((1000, 1000)), grid))
+    >>> tiles_needed(store, None, 1.0), tiles_needed(store, None, 4.0)
+    (16, 1)
+    """
+    description = store if isinstance(store, Store) else Store.open(store)
+    by_key = {entry["key"]: entry for entry in description.layers}
+    chosen = [layers] if isinstance(layers, str) else list(layers or [])
+    if not chosen:
+        others = [entry["key"] for entry in description.layers if entry["key"] != description.ground]
+        chosen = others[:1] or [description.layers[0]["key"]]
+    sources: dict[tuple[str, str], dict[str, Any]] = {}
+    if description.ground is not None:
+        sources[(description.ground, "")] = by_key[description.ground]
+    for choice in chosen:
+        key, _, view_name = choice.partition(":")
+        entry = by_key[key]
+        for band in _bands_shown(entry, view_name):
+            sources[(key, band)] = entry
+    total = 0
+    for entry in sources.values():
+        levels = entry["levels"]
+        fine_enough = [level for level in levels if level["cell"] <= cell * (1 + 1e-9)]
+        level = fine_enough[-1] if fine_enough else levels[0]
+        rows, cols = level["shape"]
+        total += -(-rows // 256) * -(-cols // 256)
+    return total
+
+
+def _bands_shown(entry: dict[str, Any], view_name: str) -> list[str]:
+    """List the bands a layer's view shows ("" for a layer without bands)."""
+    if not entry.get("bands"):
+        return [""]
+    views = entry.get("views") or {}
+    if view_name in views:
+        return list(views[view_name]["bands"])
+    if view_name:
+        return [view_name]  # a single band
+    first = next(iter(views.values()), None)
+    return list(first["bands"]) if first else [entry["bands"][0]["name"]]
+
+
+def _warn_if_many_tiles(store: Any, layers: str | list[str] | None, cell: float, held: int) -> None:
+    needed = tiles_needed(store, layers, cell)
+    if needed > held:
+        warnings.warn(
+            f"resolution={cell:g} needs about {needed:,} tiles ({needed * TILE_BYTES / 1e9:.1f} GB) for the whole "
+            f"store; the viewer holds {held:,} at a time (tiles=), so the nearest get {cell:g} m cells and the "
+            f"rest are coarser",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _choose_layer(store: Any, choice: str) -> str:

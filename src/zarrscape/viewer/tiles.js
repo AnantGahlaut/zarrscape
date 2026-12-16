@@ -5,8 +5,7 @@
 // Positions are metres from the base grid's top-left corner: east and south (see camera.js).
 
 import { FIELD_OF_VIEW } from "./camera.js";
-
-export const TILE_SIZE = 256;
+import { TILE_SIZE } from "./store.js";
 
 /**
  * The level of a layer to draw on a patch of this cell size: the finest level whose cells are at least as large
@@ -30,10 +29,13 @@ export function tilesCovering(level, east0, south0, east1, south1) {
   const tileMetres = TILE_SIZE * level.cell;
   const tileRows = Math.ceil(level.shape[0] / TILE_SIZE);
   const tileCols = Math.ceil(level.shape[1] / TILE_SIZE);
-  const col0 = Math.max(0, Math.floor(east0 / tileMetres));
-  const row0 = Math.max(0, Math.floor(south0 / tileMetres));
-  const col1 = Math.min(tileCols - 1, Math.floor((east1 - tileMetres * 1e-9) / tileMetres));
-  const row1 = Math.min(tileRows - 1, Math.floor((south1 - tileMetres * 1e-9) / tileMetres));
+  // an edge that lands on a tile boundary, give or take rounding, belongs to one tile only
+  const first = (metres) => Math.floor(metres / tileMetres + 1e-9 * Math.max(1, Math.abs(metres / tileMetres)));
+  const last = (metres) => Math.floor(metres / tileMetres - 1e-9 * Math.max(1, Math.abs(metres / tileMetres)));
+  const col0 = Math.max(0, first(east0));
+  const row0 = Math.max(0, first(south0));
+  const col1 = Math.min(tileCols - 1, last(east1));
+  const row1 = Math.min(tileRows - 1, last(south1));
   if (col1 < col0 || row1 < row0) {
     return null;
   }
@@ -48,10 +50,8 @@ export class Patches {
    * @param {number} spec.extentSouth the base's height, metres
    * @param {number} spec.baseCell the base's cell size, metres (patch edges then line up with the base's tiles)
    * @param {number} spec.finestCell the finest cell of any layer drawn (patches never get finer)
-   * @param {number} spec.coarsestCell the coarsest level's cell of the layer whose levels stop soonest (patches are
-   *   never coarser, so no patch needs more than 2 x 2 tiles)
    */
-  constructor({ extentEast, extentSouth, baseCell, finestCell, coarsestCell }) {
+  constructor({ extentEast, extentSouth, baseCell, finestCell }) {
     this.extentEast = extentEast;
     this.extentSouth = extentSouth;
     let rootSize = TILE_SIZE * baseCell;
@@ -60,7 +60,6 @@ export class Patches {
     }
     this.rootSize = rootSize;
     this.maxDepth = Math.max(0, Math.ceil(Math.log2(rootSize / (TILE_SIZE * finestCell)) - 1e-9));
-    this.minDepth = Math.min(this.maxDepth, Math.max(0, Math.ceil(Math.log2(rootSize / (TILE_SIZE * coarsestCell)) - 1e-9)));
   }
 
   /** A patch's edge length, metres. */
@@ -104,8 +103,9 @@ export function makePatch(depth, row, col) {
 
 /**
  * Choose the patches to draw for a view: start from the whole base, and split the patch whose cells look biggest
- * on screen, again and again, until every patch's cells are about a pixel or `maxPatches` is reached. Patches
- * outside the view are dropped.
+ * on screen, again and again, until every patch's cells are about a pixel or the tile budget is spent. A patch that
+ * can't be drawn (it would need more than 2 x 2 tiles of some layer) is split first. Patches outside the view are
+ * dropped.
  * @param {object} options
  * @param {Patches} options.patches
  * @param {import("./camera.js").Camera} options.camera
@@ -114,8 +114,10 @@ export function makePatch(depth, row, col) {
  * @param {[number, number]} options.heightRange the lowest and highest world y the terrain can reach
  * @param {number} [options.pixelsPerCell] split while a cell looks bigger than this many pixels
  * @param {number|null} [options.forcedCell] split every patch down to this cell size instead (metres; the nearest
- *   first, as far as `maxPatches` allows)
- * @param {number} [options.maxPatches]
+ *   first, as far as the budget allows)
+ * @param {(patch: object) => boolean} [options.drawable] whether a patch can be drawn at all
+ * @param {(patch: object) => number} [options.cost] how many tiles a patch needs
+ * @param {number} [options.budget] the most tiles all chosen patches may need together
  * @returns {Array<object>} the patches (each with `error`: its cells' size on screen, pixels)
  */
 export function selectPatches({
@@ -126,7 +128,9 @@ export function selectPatches({
   heightRange,
   pixelsPerCell = 1.0,
   forcedCell = null,
-  maxPatches = 300,
+  drawable = () => true,
+  cost = () => 1,
+  budget = 300,
 }) {
   const eye = camera.eye();
   const planes = camera.frustumPlanes(aspect);
@@ -147,31 +151,35 @@ export function selectPatches({
   if (root === null) {
     return [];
   }
-  // the blurriest patch is split first; with a forced cell size, the nearest (it gets the forced cells first)
+  // a patch that can't be drawn is split first; then the blurriest (with a forced cell size, the nearest)
   const priority = (patch) => {
-    if (patch.depth < patches.minDepth) return Infinity;
+    if (!patch.drawable) return Infinity;
     return forcedCell === null ? patch.error : 1 / (patch.distance + 1e-9);
   };
+  const prepare = (patch) => {
+    patch.drawable = drawable(patch);
+    patch.cost = cost(patch);
+    return patch;
+  };
   const heap = new MaxHeap(priority);
-  heap.push(root);
+  heap.push(prepare(root));
   const chosen = [];
-  let count = 1;
+  let spent = root.cost;
   while (heap.size > 0) {
     const patch = heap.pop();
-    const mustSplit = patch.depth < patches.minDepth;
     const tooCoarse = forcedCell === null ? patch.error > pixelsPerCell : patches.cell(patch.depth) > forcedCell * (1 + 1e-9);
-    const wantsSplit = tooCoarse && patch.depth < patches.maxDepth;
-    if (mustSplit || wantsSplit) {
-      const children = patches.children(patch).map(measure).filter((child) => child !== null);
-      if (mustSplit || count - 1 + children.length <= maxPatches) {
-        count += children.length - 1;
+    if ((!patch.drawable || tooCoarse) && patch.depth < patches.maxDepth) {
+      const children = patches.children(patch).map(measure).filter((child) => child !== null).map(prepare);
+      const after = spent - patch.cost + children.reduce((sum, child) => sum + child.cost, 0);
+      if (after <= budget) {
+        spent = after;
         for (const child of children) {
           heap.push(child);
         }
         continue;
       }
     }
-    chosen.push(patch);
+    chosen.push(patch); // one that can't be drawn stays empty: the budget can't afford the detail it needs
   }
   return chosen;
 }

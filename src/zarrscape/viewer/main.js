@@ -1,7 +1,8 @@
 // The viewer page: read the options from the address, open the store, draw, and let the camera move.
-// Options (all optional except store): store, layer, shading (soft, strong, flat, sun), sun ("direction,height" in
-// degrees), light (0 to 1), exaggeration (a number), resolution (a forced cell size, metres), stats (1 shows
-// frame times).
+// Options (all optional except store): store, layer (once per linked map, up to 4), shading (soft, strong, flat,
+// sun), sun ("direction,height" in degrees), light (0 to 1), exaggeration (a number), resolution (a forced cell
+// size, metres), tiles (how many the GPU holds), menu (1 or 0), legend / info / scale / north (0 hides them),
+// stats (1 shows frame times), checks (1 keeps the drawn picture readable, for the headless checks).
 
 import { Engine } from "./engine.js";
 import { attachControls } from "./input.js";
@@ -20,6 +21,10 @@ async function start() {
   await engine.open();
   document.title = `${engine.description.title || "store"} · zarrscape`;
   attachControls(canvas, engine);
+  canvas.addEventListener("webglcontextlost", (event) => {
+    event.preventDefault();
+    showError(new Error("the graphics card was reset; reload the page to draw again"));
+  });
   const frame = () => {
     try {
       if (engine.render() && !document.body.dataset.drawn) {
@@ -41,16 +46,24 @@ async function start() {
 
 function readOptions(query) {
   const number = (name) => (query.has(name) && !Number.isNaN(Number(query.get(name))) ? Number(query.get(name)) : undefined);
+  const shown = (name) => query.get(name) !== "0";
   const sun = query.get("sun");
   return {
     store: query.get("store"),
-    layer: query.get("layer") || undefined,
+    layers: query.getAll("layer").filter(Boolean),
     shading: query.get("shading") || "soft",
     sun: sun ? sun.split(",").map(Number) : undefined,
     light: number("light"),
     exaggeration: number("exaggeration") ?? "auto",
     resolution: number("resolution"),
+    pool: number("tiles"),
+    menu: query.has("menu") ? query.get("menu") === "1" : null,
+    legend: shown("legend"),
+    info: shown("info"),
+    scale: shown("scale"),
+    north: shown("north"),
     stats: query.get("stats") === "1",
+    checks: query.get("checks") === "1",
   };
 }
 

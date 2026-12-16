@@ -190,3 +190,9 @@ def test_categorical_layers_refuse_fractions_too_many_codes_and_other_steps():
     with pytest.raises(ValueError, match="stored exactly"):
         pick_scale([1.0, 2.0], "categorical", precision=2)
     assert pick_scale([1.0, 2.0], "categorical", precision=1) == (1.0, 0.0)
+
+
+@pytest.mark.parametrize("value", [0.5, 0.3, 1.0, 2000.25, -7.125])
+def test_a_layer_with_one_value_everywhere_comes_back_exactly(value):
+    scale, offset = pick_scale(np.array([value, value]), "continuous")
+    assert unpack(pack(np.array([value]), scale, offset), scale, offset)[0] == value

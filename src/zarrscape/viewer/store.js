@@ -86,12 +86,22 @@ export class StoreReader {
     if (response.status !== 206 && response.status !== 200) {
       throw new Error(`tile ${shardPath} (${row}, ${col}): HTTP ${response.status}`);
     }
-    const compressed = await response.arrayBuffer();
+    let compressed = await response.arrayBuffer();
     this.requests += 1;
     this.bytes += compressed.byteLength;
+    if (response.status === 200) {
+      // a server that ignores ranges sends the whole shard: the tile is the part asked for
+      compressed = compressed.slice(offset, offset + length);
+    }
+    if (compressed.byteLength !== length) {
+      throw new Error(`tile ${shardPath} (${row}, ${col}): ${compressed.byteLength} bytes, not ${length}`);
+    }
     const unzipped = await new Response(
       new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip")),
     ).arrayBuffer();
+    if (unzipped.byteLength !== TILE_SIZE * TILE_SIZE * 2) {
+      throw new Error(`tile ${shardPath} (${row}, ${col}): unzipped to ${unzipped.byteLength} bytes`);
+    }
     return new Int16Array(unzipped); // the tiles are little-endian, as every browser's typed arrays are
   }
 
@@ -150,14 +160,4 @@ export class StoreReader {
       this.shardIndexes.delete(oldest);
     }
   }
-}
-
-/** Turn a tile's codes into values: code x scale + offset, NaN for no data (-32768) and the reserved -32767. */
-export function decode(codes, scaleFactor, addOffset) {
-  const values = new Float64Array(codes.length);
-  for (let index = 0; index < codes.length; index++) {
-    const code = codes[index];
-    values[index] = code <= NO_DATA + 1 ? NaN : code * scaleFactor + addOffset;
-  }
-  return values;
 }

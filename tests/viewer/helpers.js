@@ -77,9 +77,12 @@ ${chromeSaid}`);
   return { port, stop };
 }
 
-/** Open a page in Chrome and talk to it: evaluate code, collect console errors. */
-export async function openPage(port, url) {
-  const response = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+/**
+ * Open a page in Chrome and talk to it: evaluate code, collect console errors and missing files. `before` is code
+ * run in the page before its own (e.g. to stand in for the network).
+ */
+export async function openPage(port, url, { before = null } = {}) {
+  const response = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" });
   const target = await response.json();
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
@@ -119,6 +122,9 @@ export async function openPage(port, url) {
     });
   await send("Runtime.enable");
   await send("Log.enable");
+  await send("Page.enable");
+  if (before) await send("Page.addScriptToEvaluateOnNewDocument", { source: before });
+  await send("Page.navigate", { url: url + (url.includes("?") ? "&" : "?") + "checks=1" });
   /** Run an async function's source in the page and return its result. */
   const run = async (source, timeoutMs = 600000) => {
     const result = await send("Runtime.evaluate", {
@@ -132,8 +138,80 @@ export async function openPage(port, url) {
     }
     return result.result.value;
   };
-  return { run, errors, missing, close: () => socket.close() };
+  // closing ends the tab too (open tabs would each keep drawing and holding their tile pool)
+  const close = () => {
+    socket.close();
+    return fetch(`http://127.0.0.1:${port}/json/close/${target.id}`).catch(() => null);
+  };
+  return { run, errors, missing, close };
 }
+
+/** Code for the pages, as text to put into a page function: waiting for the engine, reading the picture. */
+export const PAGE_HELPERS = `
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  const waitEngine = async () => {
+    for (let waited = 0; !(window.__zarrscape && window.__zarrscape.patches); waited += 50) {
+      if (document.body && document.body.dataset.error) throw new Error(document.body.dataset.error);
+      if (waited > 60000) throw new Error("the engine didn't open the store");
+      await sleep(50);
+    }
+    return window.__zarrscape;
+  };
+  // wait for every tile to arrive (without forcing redraws: the engine draws when a tile comes)
+  const waitReady = async (engine, limitMs) => {
+    const started = performance.now();
+    engine.dirty = true;
+    while (performance.now() - started < limitMs) {
+      await sleep(100);
+      if (engine.stats.ready) return true;
+    }
+    return false;
+  };
+  // draw a fresh frame and read it back: {width, height, data, at(x, y) -> [r, g, b] from the top-left}
+  const picture = async (engine) => {
+    engine.dirty = true;
+    await nextFrame();
+    const gl = engine.gl;
+    const width = gl.drawingBufferWidth;
+    const height = gl.drawingBufferHeight;
+    const data = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    const ratio = width / engine.canvas.getBoundingClientRect().width;
+    const at = (x, y) => {
+      const px = Math.round(x * ratio);
+      const py = height - 1 - Math.round(y * ratio);
+      const index = (py * width + px) * 4;
+      return [data[index], data[index + 1], data[index + 2]];
+    };
+    return { width, height, data, at };
+  };
+  // the share of the picture that isn't background
+  const coverage = (data) => {
+    let drawn = 0;
+    let looked = 0;
+    for (let index = 0; index < data.length; index += 4 * 97) {
+      looked += 1;
+      if (data[index] + data[index + 1] + data[index + 2] > 12) drawn += 1;
+    }
+    return drawn / looked;
+  };
+  const ramp = (stops, along) => {
+    const position = Math.min(Math.max(along, 0), 1) * (stops.length - 1);
+    const below = Math.floor(position);
+    const above = Math.min(below + 1, stops.length - 1);
+    const share = position - below;
+    return stops[below].map((value, channel) => value * (1 - share) + stops[above][channel] * share);
+  };
+  const VIRIDIS = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]];
+  const GREYS = [[18, 20, 22], [80, 86, 90], [150, 156, 158], [212, 216, 216], [255, 255, 255]];
+  const NO_COLOUR = [0.47 * 255, 0.49 * 255, 0.5 * 255];
+  const differs = (got, want, tolerance = 4) => Math.max(...got.map((value, channel) => Math.abs(value - want[channel]))) > tolerance;
+  const softwareRendering = (engine) => {
+    const info = engine.gl.getExtension("WEBGL_debug_renderer_info");
+    return /swiftshader|llvmpipe|software/i.test(info ? engine.gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "");
+  };
+`;
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

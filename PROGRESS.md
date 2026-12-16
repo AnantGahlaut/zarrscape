@@ -428,3 +428,53 @@ with simulated windows and pages); that is part of the M2 check-in.
 
 Try it:
 `.venv\Scripts\python -c "import zarrscape as zs, zarrscape.examples as ex; zs.view(ex.synthetic('site.zarr', overwrite=True))"`
+
+## 2026-12-16 · WP7 viewer engine · ✅
+Built (`src/zarrscape/viewer/`, plain JavaScript modules, no build step):
+- `store.js`: reads `zarrscape.json`, each shard's index once (a request for its last bytes, kept in a cache), then
+  single tiles by byte range, unzipped in the browser; also through servers that ignore byte ranges.
+- `camera.js`: an orbiting camera in double precision; everything is drawn relative to the eye, so a 1 cm cell next
+  to the camera and a 1,000 km horizon are both precise.
+- `tiles.js`: the map split into patches (a quadtree): the blurriest patch is split first until cells are about a
+  pixel or the tile budget is spent; a patch whose layer would need more than 2 x 2 tiles is split first; with
+  `resolution=` the nearest patches get the forced cell size.
+- `render.js`: one shared 64 x 64 mesh lifted on the GPU from a pool of 512 tiles (one texture array); heights
+  interpolated between cell centres; each patch reads the real cells across its edges from the neighbouring tiles,
+  so neighbours join without seams; one look at the 4 x 4 cells around each pixel gives its height and a smooth
+  slope (hillshade "soft", "strong", "flat", "sun"); cells without data cut away exactly; short skirts only where a
+  neighbour is drawn (none at the edge of the data or the map).
+- `engine.js`: chooses the patches for up to 4 linked maps (one camera), asks for tiles (8 at once, nearest first,
+  cancelling unwanted ones, failed ones tried again with a growing wait), uploads at most 4 ms of tiles per frame,
+  draws far-to-near depth slices (the GPU skips hidden pixels), and draws only when something changed.
+- `input.js`: mouse and touch; turning pivots on the ground in the middle of the map, zooming keeps the point under
+  the cursor, a two-finger twist turns around the fingers; the camera is lifted above the ground, never snapped to it.
+- Python: `zs.view(..., tiles=)` (the pool's size, 64-2048) and a warning when a forced `resolution=` needs more tiles
+  for the whole store than the viewer holds; `pick_scale` now stores a layer with one value everywhere exactly (0.5
+  read back as 0 before).
+
+Tests: 383 passed locally (+7 skipped doctests). Viewer checks, all in headless Chrome:
+- `check_engine.js`: zooms the 1,000 km giant scene down to 1 cm (depth 19/19, picture fully covered, no tile fetched
+  over and over; slowest frame gap 74 ms, median 17 ms on this laptop) and the synthetic site; a precision probe on
+  the GPU: the 2 cm line where two 1 cm tiles meet at the far corner is drawn where it is, the same in two frames.
+- `check_pictures.js` (new): a tilted plane shades evenly (0 of 878,000 pixels off); holes stay their size; nothing
+  hangs below the edge of the data; patch edges change the picture no more than lines inside patches (hills, one
+  level and several); colours of one band, RGB, normalised difference and classes at 250 m to 6 km (0 of 27,850
+  points wrong); a flat map; a one-level layer in a 64-tile pool settles; the picture recovers after 3 s of server
+  errors.
+- `check_store_reader.js`: every tile matches Python, also through a server that ignores ranges, with few cached
+  indexes, an empty tile inside a shard, a cancelled read retried. `check_selection.js`: patch choice, tile
+  bookkeeping, and the camera moves keeping their point in place.
+On CI's software rendering, frame gaps are reported, not checked (they are asserted on a real GPU).
+
+Review: a fresh reviewer found 12 bugs; all fixed, among them: a tile that failed once stayed empty for good; servers
+that ignore ranges gave a blank map; layers with uneven levels blew the tile budget (endless refetching); a parent
+patch smeared over its children while they loaded; a flat map drawn as 3D; shading seams on patch edges; holes
+judged per mesh point; a half-cell shift between terrain and colours; checks that could not fail (the pool count,
+the precision probe on the CPU) were replaced. Anant then found streaky walls under the edge of the data, odd camera
+moves and a visible tile grid; all three fixed (causes and checks above). Speed: the giant scene's 1 cm close-up went
+from 157 to 41 ms a frame.
+Not done: lost WebGL contexts show a message (reload) rather than recovering.
+
+Try it:
+`.venv\Scripts\python -c "import zarrscape as zs, zarrscape.examples as ex; zs.view(ex.synthetic('site.zarr', overwrite=True))"`
+

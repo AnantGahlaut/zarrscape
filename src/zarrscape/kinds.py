@@ -182,12 +182,13 @@ def pick_scale(values: ArrayLike, kind: str, precision: float | str = "auto") ->
             )
         return (step, _offset_on_step(middle, step))
 
+    if value_span == 0:
+        # one value everywhere: it becomes the offset, so code 0 gives it back exactly (rounding the offset to the
+        # step would turn 0.5 into 0)
+        return (info.step or 1.0, middle)
     # never finer than float64 can tell apart at the data's size: finer steps would only store rounding noise
     float_resolution = float(np.spacing(max(abs(lowest), abs(highest))))
-    if value_span > 0:
-        finest_fitting = nice_step(max(value_span / USABLE_CODES, float_resolution))
-    else:
-        finest_fitting = info.step or 1.0
+    finest_fitting = nice_step(max(value_span / USABLE_CODES, float_resolution))
     if info.step is None:
         return (finest_fitting, _offset_on_step(middle, finest_fitting))
     if value_span <= USABLE_CODES * info.step * (1 + 1e-9):

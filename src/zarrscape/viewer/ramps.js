@@ -37,8 +37,10 @@ export function rampGradient(name) {
   return `linear-gradient(90deg, ${stops.map((stop) => `rgb(${stop.join(",")})`).join(", ")})`;
 }
 
-/** "#68ab5f" as [r, g, b] from 0 to 1. */
+/** "#68ab5f" (or "#6a5") as [r, g, b] from 0 to 1. */
 export function hexColour(hex) {
-  const value = parseInt(hex.replace("#", ""), 16);
+  let digits = hex.replace("#", "");
+  if (digits.length === 3) digits = [...digits].map((digit) => digit + digit).join("");
+  const value = parseInt(digits, 16);
   return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
 }

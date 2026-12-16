@@ -1,51 +1,20 @@
 // The viewer engine's headless check (TASKS.md WP7): in Chrome, zoom from the whole 1,000 km giant scene down to
 // its 1 cm cells along a scripted camera path, and the same on the synthetic site. Passes when the finest level is
-// drawn at the end, no frame takes over 100 ms after the first second, the tile pool never overflows, there are no
-// errors, and two neighbouring 1 cm cells at the far corner land at least a pixel apart, the same in every frame.
+// drawn at the end, the picture is covered, no frame takes over 100 ms after the first second (asserted on a real
+// GPU; reported only under software rendering, as on CI machines), no tile is fetched over and over, there are no
+// errors, and the precision probe passes: on the GPU, the 2 cm line where two 1 cm tiles meet at the far corner of
+// the scene is drawn exactly where it is, with the tile's own colour 5 cm away, the same in two frames.
 // Run: node tests/viewer/check_engine.js
-import { openPage, startChrome, startServers } from "./helpers.js";
+import { openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
 
 // runs in the page: the scripted camera path and what is measured along it
-const CAMERA_PATH = async (spec) => {
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
-  for (let waited = 0; !(window.__zarrscape && window.__zarrscape.patches); waited += 50) {
-    if (document.body.dataset.error) throw new Error(document.body.dataset.error);
-    if (waited > 60000) throw new Error("the engine didn't open the store");
-    await sleep(50);
-  }
-  const engine = window.__zarrscape;
+const CAMERA_PATH = `async (spec) => {
+  ${PAGE_HELPERS}
+  const engine = await waitEngine();
   const camera = engine.camera;
-  // wait for every tile to arrive (without forcing redraws: the engine draws when a tile comes)
-  const waitReady = async (limitMs) => {
-    const started = performance.now();
-    engine.dirty = true;
-    while (performance.now() - started < limitMs) {
-      await sleep(100);
-      if (engine.stats.ready) return true;
-    }
-    return false;
-  };
-  // the share of the picture that isn't background (read back from the drawing buffer)
-  const covered = () => {
-    const gl = engine.gl;
-    const width = gl.drawingBufferWidth;
-    const height = gl.drawingBufferHeight;
-    const pixels = new Uint8Array(width * height * 4);
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    let drawn = 0;
-    let looked = 0;
-    for (let index = 0; index < pixels.length; index += 4 * 97) {
-      looked += 1;
-      if (pixels[index] + pixels[index + 1] + pixels[index + 2] > 12) drawn += 1;
-    }
-    return drawn / looked;
-  };
-  const wholeReady = await waitReady(60000);
+  const wholeReady = await waitReady(engine, 60000);
   const wholePatches = engine.stats.drawn;
-  engine.dirty = true;
-  await nextFrame();
-  const wholeCovered = covered();
+  const wholeCovered = coverage((await picture(engine)).data);
   const startedAt = performance.now();
   // from the whole view down to the finest cells, towards a point near the far corner
   const target = spec.target;
@@ -53,47 +22,39 @@ const CAMERA_PATH = async (spec) => {
   camera.pitch = 1.0;
   const from = camera.distance;
   const to = spec.finalDistance;
-  let mostSlots = 0;
   const gaps = [];
   let last = performance.now();
   for (let step = 0; step <= spec.steps; step++) {
     camera.distance = from * (to / from) ** (step / spec.steps);
     camera.yaw += 0.004;
-    engine.dirty = true;
+    camera.target[1] = engine.groundY(target[0], target[1]) ?? camera.target[1]; // the path follows the ground
+    engine.moved();
     await nextFrame();
     const now = performance.now();
     gaps.push(now - last);
     last = now;
-    mostSlots = Math.max(mostSlots, engine.stats.slotsUsed);
   }
-  const finalReady = await waitReady(spec.closeWaitMs);
+  // as finer ground arrives, the path settles on it (a few rounds); being ready at the end is what counts
+  let finalReady = await waitReady(engine, spec.closeWaitMs);
+  for (let round = 0; round < 4; round++) {
+    const ground = engine.groundY(target[0], target[1]);
+    if (ground === null || Math.abs(ground - camera.target[1]) <= spec.finalDistance * 0.01) break;
+    camera.target[1] = ground;
+    engine.moved();
+    finalReady = await waitReady(engine, 60000);
+  }
   // what was still pending, if it never finished
   const pending = {
     inFlight: engine.inFlight.size,
     chosen: engine.stats.chosen,
     drawn: engine.stats.drawn,
+    undrawable: engine.stats.undrawable,
+    failing: engine.stats.failing,
     waiting: [...engine.wanted.keys()].filter((key) => !engine.pool.has(key) && !engine.empty.has(key)).length,
-    target: camera.target,
-    distance: camera.distance,
   };
-  engine.dirty = true;
-  await nextFrame();
-  const closeCovered = covered();
-  mostSlots = Math.max(mostSlots, engine.stats.slotsUsed);
-  // the precision probe: two neighbouring finest cells next to the target, projected in two frames
-  const cell = spec.finestCell;
-  const groundY = engine.groundY(target[0], target[1]) ?? camera.target[1];
-  const probe = () => [
-    engine.screenPoint([target[0] + cell / 2, groundY, target[1] + cell / 2]),
-    engine.screenPoint([target[0] + (cell * 3) / 2, groundY, target[1] + cell / 2]),
-  ];
-  engine.dirty = true;
-  await nextFrame();
-  const first = probe();
-  engine.dirty = true;
-  await nextFrame();
-  const second = probe();
+  const closeCovered = coverage((await picture(engine)).data);
   const renderTimes = engine.stats.frames.filter((frame) => frame.at > startedAt + 1000).map((frame) => frame.ms);
+  const laterGaps = gaps.slice(Math.ceil(gaps.length * 0.1));
   return {
     wholeReady,
     pending,
@@ -105,18 +66,59 @@ const CAMERA_PATH = async (spec) => {
     maxDepth: engine.patches.maxDepth,
     cell: engine.stats.cell,
     drawn: engine.stats.drawn,
-    mostSlots,
+    slotsUsed: engine.stats.slotsUsed,
     slotsMax: engine.stats.slotsMax,
+    mostFetches: engine.stats.mostFetches,
     slowestRender: Math.max(...renderTimes),
-    slowestFrameGap: Math.max(...gaps.slice(Math.ceil(gaps.length * 0.1))),
-    medianFrameGap: gaps.sort((a, b) => a - b)[gaps.length >> 1],
-    apart: first[0] && first[1] ? Math.hypot(first[1][0] - first[0][0], first[1][1] - first[0][1]) : 0,
-    steady: JSON.stringify(first) === JSON.stringify(second),
+    slowestFrameGap: Math.max(...laterGaps),
+    medianFrameGap: [...gaps].sort((a, b) => a - b)[gaps.length >> 1],
+    software: softwareRendering(engine),
     requests: engine.stats.requests,
     megabytes: engine.stats.bytes / 1e6,
     engineErrors: engine.stats.errors,
   };
-};
+}`;
+
+// runs in the page: the giant scene's pattern layer (each tile's edge cells are -1, its inside its level, plus 0.5
+// on every other tile) drawn flat at the far corner, 0.6 m away, looking straight down
+const PRECISION_PROBE = `async () => {
+  ${PAGE_HELPERS}
+  const engine = await waitEngine();
+  const camera = engine.camera;
+  const tileMetres = 2.56; // 256 cells of 1 cm
+  const line = Math.round(999_990 / tileMetres) * tileMetres; // where two tiles meet (the edge cells either side)
+  const south = Math.floor(999_990 / tileMetres) * tileMetres + tileMetres / 2; // the middle of a tile's row
+  camera.target = [line, 0, south];
+  camera.yaw = 0;
+  camera.pitch = 1.5;
+  camera.distance = 0.6;
+  await waitReady(engine, 30000);
+  camera.target[1] = engine.groundY(line, south) ?? camera.target[1];
+  engine.moved();
+  const ready = await waitReady(engine, 120000);
+  const first = await picture(engine);
+  const second = await picture(engine);
+  let changed = 0;
+  for (let index = 0; index < first.data.length; index++) if (first.data[index] !== second.data[index]) changed++;
+  const range = engine.maps[0].colour.ranges[0];
+  const colourOf = (value) => ramp(VIRIDIS, (value - range[0]) / (range[1] - range[0]));
+  const y = engine.groundY(line, south);
+  const onLine = engine.screenPoint([line, y, south]);
+  const inside = engine.screenPoint([line + 0.05, engine.groundY(line + 0.05, south), south]);
+  const cellPixels = Math.abs(engine.screenPoint([line + 0.01, y, south])[0] - onLine[0]);
+  const lineColour = first.at(...onLine);
+  const insideColour = first.at(...inside);
+  return {
+    ready,
+    cell: engine.stats.cell,
+    cellPixels,
+    changed,
+    lineColour,
+    insideColour,
+    lineRight: !differs(lineColour, colourOf(-1)),
+    insideRight: !differs(insideColour, colourOf(0)) || !differs(insideColour, colourOf(0.5)),
+  };
+}`;
 
 async function checkScene(chrome, name, url, spec, problems) {
   const page = await openPage(chrome.port, url);
@@ -124,9 +126,10 @@ async function checkScene(chrome, name, url, spec, problems) {
     const result = await page.run(`async () => (${CAMERA_PATH})(${JSON.stringify(spec)})`);
     const report = `${name}: whole view ${result.wholePatches} patches, terrain on ${(result.wholeCovered * 100).toFixed(0)} % of the picture; ` +
       `close up ${(result.closeCovered * 100).toFixed(0)} %; at the end depth ${result.deepest}/${result.maxDepth}, ` +
-      `${result.cell} m cells, ${result.drawn} patches; most tiles in the pool ${result.mostSlots}/${result.slotsMax}; ` +
-      `slowest frame (drawing) ${result.slowestRender.toFixed(1)} ms; frame gaps: median ${result.medianFrameGap.toFixed(0)} ms, ` +
-      `slowest ${result.slowestFrameGap.toFixed(0)} ms; 1-cell probe ${result.apart.toFixed(1)} px apart; ` +
+      `${result.cell} m cells, ${result.drawn} patches; tiles in the pool ${result.slotsUsed}/${result.slotsMax} (fixed size); ` +
+      `most fetches of one tile ${result.mostFetches}; slowest frame (drawing) ${result.slowestRender.toFixed(1)} ms; ` +
+      `frame gaps: median ${result.medianFrameGap.toFixed(0)} ms, slowest ${result.slowestFrameGap.toFixed(0)} ms` +
+      `${result.software ? " (software rendering: gaps reported, not checked)" : ""}; ` +
       `${result.requests} requests, ${result.megabytes.toFixed(1)} MB`;
     console.log(report);
     const fail = (message) => problems.push(`${name}: ${message}`);
@@ -136,15 +139,36 @@ async function checkScene(chrome, name, url, spec, problems) {
     if (result.closeCovered < 0.97) fail(`the close-up covers only ${(result.closeCovered * 100).toFixed(0)} % of the picture`);
     if (result.deepest !== result.maxDepth) fail(`the deepest patch drawn is ${result.deepest}, not the finest (${result.maxDepth})`);
     if (Math.abs(result.cell - spec.finestCell) > spec.finestCell * 1e-9) fail(`the drawn cells are ${result.cell} m, not ${spec.finestCell} m`);
-    if (result.mostSlots > result.slotsMax) fail(`the pool overflowed (${result.mostSlots} > ${result.slotsMax})`);
+    if (result.mostFetches > 3) fail(`one tile was fetched ${result.mostFetches} times (tiles are fetched over and over)`);
     if (result.slowestRender > 100) fail(`a frame took ${result.slowestRender.toFixed(0)} ms to draw (over 100 ms)`);
-    if (result.apart < 1) fail(`neighbouring finest cells are ${result.apart.toFixed(2)} px apart (under 1)`);
-    if (!result.steady) fail("the probe moved between two identical frames");
+    if (!result.software && result.slowestFrameGap > 100) fail(`frames came ${result.slowestFrameGap.toFixed(0)} ms apart (over 100 ms)`);
     if (result.engineErrors.length) fail(`engine errors: ${result.engineErrors.slice(0, 3).join(" | ")}`);
     if (page.errors.length) fail(`console errors: ${page.errors.slice(0, 3).join(" | ")}`);
     // a 404 may only ever be a shard (a missing shard means no data), never the page, its code or a description
     const notShards = page.missing.filter((url) => !/\/c\/(\d+\/)+\d+(\?|$)/.test(url));
     if (notShards.length) fail(`missing files that aren't shards: ${notShards.slice(0, 3).join(" | ")}`);
+  } finally {
+    page.close();
+  }
+}
+
+async function checkPrecision(chrome, url, problems) {
+  const page = await openPage(chrome.port, `${url}&layer=pattern&shading=flat`);
+  try {
+    const result = await page.run(PRECISION_PROBE);
+    console.log(
+      `precision probe: ${result.cell} m cells, 1 cell = ${result.cellPixels.toFixed(1)} px; the tiles' 2 cm line ` +
+        `${JSON.stringify(result.lineColour)}, 5 cm inside ${JSON.stringify(result.insideColour)}; ` +
+        `${result.changed} bytes changed between two identical frames`,
+    );
+    const fail = (message) => problems.push(`precision probe: ${message}`);
+    if (!result.ready) fail("the far corner never finished loading");
+    if (Math.abs(result.cell - 0.01) > 1e-12) fail(`drawn at ${result.cell} m, not 1 cm`);
+    if (result.cellPixels < 1) fail(`a 1 cm cell is ${result.cellPixels.toFixed(2)} px wide (under 1)`);
+    if (!result.lineRight) fail(`the line where two tiles meet isn't drawn where it is (${JSON.stringify(result.lineColour)})`);
+    if (!result.insideRight) fail(`5 cm inside the tile the colour is wrong (${JSON.stringify(result.insideColour)})`);
+    if (result.changed) fail(`two identical frames differ in ${result.changed} bytes (jitter)`);
+    if (page.errors.length) fail(`console errors: ${page.errors.slice(0, 3).join(" | ")}`);
   } finally {
     page.close();
   }
@@ -163,6 +187,7 @@ async function main() {
       wholeCovered: 0.2,
       closeWaitMs: 300000,
     }, problems);
+    await checkPrecision(chrome, servers.views.giant, problems);
     await checkScene(chrome, "synthetic site", servers.views.synthetic, {
       target: [2_000.0, 2_000.0],
       finalDistance: 60,

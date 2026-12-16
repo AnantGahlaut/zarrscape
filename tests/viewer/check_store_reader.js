@@ -1,5 +1,7 @@
 // Check the viewer's store reader (src/zarrscape/viewer/store.js) against what Python reads: tiles of the giant
-// test scene (made on request) and of a small real store, through shard indexes and byte ranges.
+// test scene (made on request) and of a small real store, through shard indexes and byte ranges; also through a
+// server that ignores byte ranges, with few shard indexes kept, an empty tile inside a shard, and a cancelled read
+// that is asked for again.
 // Run: node tests/viewer/check_store_reader.js   (PYTHON may name the Python to use)
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -51,6 +53,46 @@ async function main() {
       }
       console.log(`${name}: ${expected[name].length} tiles compared, ${reader.requests} requests, ${(reader.bytes / 1e6).toFixed(2)} MB`);
     }
+
+    // the same tiles of the small store through a server that ignores byte ranges (it sends whole files), and
+    // with only 2 shard indexes kept (so they are dropped and read again)
+    const ignoringRanges = (url, options = {}) => fetch(url, { ...options, headers: {} });
+    const plain = new StoreReader(store, { fetchFunction: ignoringRanges, maxShardIndexes: 2 });
+    await plain.open();
+    for (const round of [1, 2]) {
+      for (const want of expected.store) {
+        const level = plain.layer(want.layer).levels[want.level];
+        const got = summary(await plain.tile(level, want.row, want.col, want.band ?? null));
+        const wantSummary = { sum: want.sum, no_data: want.no_data, cells: want.cells };
+        if (JSON.stringify(got) !== JSON.stringify(wantSummary)) {
+          problems.push(`ignoring ranges, round ${round}: ${want.layer} tile (${want.row}, ${want.col}): got ${JSON.stringify(got)}`);
+        }
+      }
+    }
+    if (plain.shardIndexes.size > 2) problems.push(`${plain.shardIndexes.size} shard indexes kept, not at most 2`);
+
+    // an empty tile inside a shard that exists (its index entry is 2^64 - 1): no data, and no error
+    const scene = new StoreReader(giant);
+    await scene.open();
+    const finest = scene.layer("base").levels.at(-1); // one tile, in a shard with room for 64 x 64
+    if ((await scene.tile(finest, 0, 0)) === null) problems.push("the giant scene's coarsest tile is empty");
+    if ((await scene.tile(finest, 0, 1)) !== null) problems.push("an empty index entry doesn't read as no data");
+
+    // a cancelled read fails as cancelled, and the same tile reads fine when asked for again
+    const want = expected.store[0];
+    const again = new StoreReader(store);
+    await again.open();
+    const level = again.layer(want.layer).levels[want.level];
+    const controller = new AbortController();
+    const cancelled = again.tile(level, want.row, want.col, null, controller.signal);
+    controller.abort();
+    const outcome = await cancelled.then(() => "read", (error) => error.name);
+    if (outcome !== "AbortError" && outcome !== "read") problems.push(`a cancelled read failed with ${outcome}`);
+    const retried = summary(await again.tile(level, want.row, want.col));
+    if (JSON.stringify(retried) !== JSON.stringify({ sum: want.sum, no_data: want.no_data, cells: want.cells })) {
+      problems.push(`a cancelled tile read wrongly when asked for again: ${JSON.stringify(retried)}`);
+    }
+    console.log(`ignoring ranges: ${expected.store.length} tiles x 2 rounds compared, ${plain.requests} requests; empty entry, cancel and retry checked`);
   } finally {
     helper.stdin.end();
   }

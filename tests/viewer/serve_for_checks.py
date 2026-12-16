@@ -1,7 +1,8 @@
 """Serve what the viewer checks need, and say what the tiles should hold (run by the check_*.js scripts).
 
 Starts the giant test scene and a small store (terrain, a layer with explicit levels, a band layer), and the viewer
-for each; with ``--synthetic`` also the synthetic example site. Prints one line of JSON (the addresses and, for a few
+for each; with ``--synthetic`` also the synthetic example site; with ``--pictures`` the stores whose pictures
+check_pictures.js knows exactly (a tilted plane, a flat map). Prints one line of JSON (the addresses and, for a few
 tiles, what Python reads there), then serves until its input closes.
 """
 
@@ -52,6 +53,88 @@ def small_store(folder):
     return store
 
 
+PLANE_CELLS = 2048  # 1 m cells
+
+
+def plane_store(folder):
+    """A tilted plane at 1 m (2,048 m across, rising 0.3 m per metre east and 0.2 m per metre north) for checking
+    the picture: two small holes (2 x 2 cells between the mesh's points, 1 cell on one), one colour everywhere, a
+    layer with one level only, and 3 m layers over the top-left 1,200 m with stripes 81 m wide (whole cells at
+    every level): one band, three bands (true colours, a normalised difference with 0 + 0 cells), classes."""
+    rows, cols = np.mgrid[0:PLANE_CELLS, 0:PLANE_CELLS]
+    grid = Grid(32611, (1.0, 0.0, 600000.0, 0.0, -1.0, 5000000.0), (PLANE_CELLS, PLANE_CELLS))
+    terrain = 1000.0 + 0.3 * cols + 0.2 * (PLANE_CELLS - 1 - rows)
+    terrain[1601:1603, 1601:1603] = np.nan
+    terrain[1640, 1640] = np.nan
+    store = zs.Store.create(Path(folder) / "plane.zarr", base=(terrain, grid), title="Plane")
+    everywhere = np.full((PLANE_CELLS, PLANE_CELLS), 1.0)
+    store.add_layer("flat", (everywhere, grid), range=(0.0, 2.0))
+    store.add_layer("single", (everywhere, grid), range=(0.0, 2.0), levels=[1.0])
+    small = Grid(32611, (3.0, 0.0, 600000.0, 0.0, -3.0, 5000000.0), (400, 400))
+    rows3, cols3 = np.mgrid[0:400, 0:400]
+    across = (np.floor((cols3 + 0.5) * 3.0 / 81.0) % 2).astype(float)  # by east
+    down = (np.floor((rows3 + 0.5) * 3.0 / 81.0) % 2).astype(float)  # by south
+    coarse = {"levels": [3, 9, 27], "resolution": "native"}
+    store.add_layer("stripes", (across, small), range=(0.0, 1.0), **coarse)
+    store.add_layer(
+        "img",
+        [(across, small), (down, small), (np.full((400, 400), 0.5), small)],
+        kind="bands",
+        band_names=["red", "green", "blue"],
+        views={"true colour": ["red", "green", "blue"], "nd": ["red", "green"]},
+        range=(0.0, 1.0),
+        **coarse,
+    )
+    store.add_layer(
+        "classes",
+        (10.0 + across + 2.0 * down, small),
+        kind="categorical",
+        classes={10: ("a", "#ff0000"), 11: ("b", "#00ff00"), 12: ("c", "#0000ff"), 13: ("d", "#ffffff")},
+        **coarse,
+    )
+    return store
+
+
+EDGE_CENTRE = 512.0  # the island's middle, metres east and south
+EDGE_RADIUS = 400.0  # its mean radius; it wobbles 40 m either way
+
+
+def edge_store(folder):
+    """An island of data with a wobbly edge in a 1,024 m square at 1 m (no data outside): a dome, lowest at its edge,
+    so from outside nothing of it shows below its near edge. A small spot in the far corner is 500 m lower, so the
+    store's lowest height is far below the island's edge (anything hanging from the edge would show)."""
+    rows, cols = np.mgrid[0:1024, 0:1024]
+    east = cols + 0.5 - EDGE_CENTRE
+    south = rows + 0.5 - EDGE_CENTRE
+    distance = np.hypot(east, south)
+    radius = EDGE_RADIUS + 40.0 * np.sin(5.0 * np.arctan2(south, east))
+    terrain = 2100.0 - 0.0005 * distance**2 + 3.0 * np.sin(cols / 23.0)
+    terrain[distance >= radius] = np.nan
+    terrain[:8, -8:] = 1500.0
+    grid = Grid(32611, (1.0, 0.0, 600000.0, 0.0, -1.0, 5000000.0), (1024, 1024))
+    return zs.Store.create(Path(folder) / "edge.zarr", base=(terrain, grid), title="Island")
+
+
+def hills_store(folder):
+    """Smooth hills at 1 m, 2,048 m across (no data missing), with a layer of one colour: big enough that near and
+    far patches are drawn at different levels, so the joins between patches (at one level and between levels) can
+    be checked, and with nothing but the shading changing from pixel to pixel."""
+    rows, cols = np.mgrid[0:2048, 0:2048]
+    terrain = 2000.0 + 30.0 * np.sin(cols / 150.0) * np.cos(rows / 190.0) + 6.0 * np.sin(cols / 61.0 + rows / 83.0)
+    grid = Grid(32611, (1.0, 0.0, 600000.0, 0.0, -1.0, 5000000.0), (2048, 2048))
+    store = zs.Store.create(Path(folder) / "hills.zarr", base=(terrain, grid), title="Hills")
+    store.add_layer("flat", (np.full((2048, 2048), 1.0), grid), range=(0.0, 2.0))  # one colour: only shading shows
+    return store
+
+
+def flat_map_store(folder):
+    """Snow depth with no terrain (``base_kind="continuous"``: the store says it has no ground), 6 km at 10 m."""
+    rows, cols = np.mgrid[0:600, 0:600]
+    grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (600, 600))
+    depth = 1.0 + 0.8 * np.sin(cols / 40.0) * np.cos(rows / 30.0)
+    return zs.Store.create(Path(folder) / "flat_map.zarr", base=(depth, grid), base_kind="continuous", title="Flat map")
+
+
 def main():
     folder = tempfile.mkdtemp()
     store = small_store(folder)
@@ -59,6 +142,11 @@ def main():
     viewers = {"giant": zs.serve(giant.url)}
     if "--synthetic" in sys.argv:
         viewers["synthetic"] = zs.serve(synthetic(Path(folder) / "synthetic.zarr"))
+    if "--pictures" in sys.argv:
+        viewers["plane"] = zs.serve(plane_store(folder))
+        viewers["flat_map"] = zs.serve(flat_map_store(folder))
+        viewers["edge"] = zs.serve(edge_store(folder))
+        viewers["hills"] = zs.serve(hills_store(folder))
     with zs.serve(store) as served:
         viewers["store"] = served
         layers = {layer["key"]: layer for layer in store.layers}

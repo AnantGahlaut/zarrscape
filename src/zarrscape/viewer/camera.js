@@ -45,7 +45,7 @@ export class Camera {
     return { right, up, forward };
   }
 
-  /** How near and far the camera sees (metres); logarithmic depth keeps both precise. */
+  /** How near and far the camera can see (metres); the engine draws that range in slices, each precise. */
   depthRange(sceneSize) {
     const near = Math.max(1e-3, this.distance * 1e-4);
     const far = Math.max(this.distance * 100, sceneSize * 4);
@@ -54,11 +54,12 @@ export class Camera {
 
   /**
    * The view-projection matrix with the camera at the origin (column-major, as WebGL wants): vertices are given
-   * relative to the eye. In double precision (the renderer turns it into 32-bit floats).
+   * relative to the eye. In double precision (the renderer turns it into 32-bit floats). `range` ({near, far},
+   * metres) is the slice of distances drawn; by default all the camera can see.
    */
-  viewProjection(aspect, sceneSize) {
+  viewProjection(aspect, sceneSize, range = null) {
     const { right, up, forward } = this.axes();
-    const { near, far } = this.depthRange(sceneSize);
+    const { near, far } = range ?? this.depthRange(sceneSize);
     const focal = 1 / Math.tan(FIELD_OF_VIEW / 2);
     // the view rotation (rows: right, up, -forward) and the perspective projection
     const view = [right[0], up[0], -forward[0], 0, right[1], up[1], -forward[1], 0, right[2], up[2], -forward[2], 0, 0, 0, 0, 1];
@@ -114,6 +115,25 @@ export class Camera {
   turn(deltaYaw, deltaPitch) {
     this.yaw += deltaYaw;
     this.pitch = Math.min(MAX_PITCH, Math.max(MIN_PITCH, this.pitch + deltaPitch));
+  }
+
+  /** Turn around a point on the line of sight from now on: it becomes the target; the eye and the view stay. */
+  pivotAt(point) {
+    const eye = this.eye();
+    const distance = Math.hypot(point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]);
+    if (!(distance >= this.minDistance && distance <= this.maxDistance)) return;
+    this.target = [point[0], point[1], point[2]];
+    this.distance = distance;
+  }
+
+  /** Turn around the vertical line through a point (radians): the target and the eye swing round it together. */
+  turnAround(point, deltaYaw) {
+    const east = this.target[0] - point[0];
+    const south = this.target[2] - point[2];
+    const cos = Math.cos(deltaYaw);
+    const sin = Math.sin(deltaYaw);
+    this.target = [point[0] + east * cos + south * sin, this.target[1], point[2] - east * sin + south * cos];
+    this.yaw += deltaYaw;
   }
 
   /** Move the target (and the eye with it) by a horizontal step (metres east, metres south). */

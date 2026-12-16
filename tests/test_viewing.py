@@ -9,6 +9,7 @@ import threading
 import time
 import types
 import urllib.parse
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -390,3 +391,25 @@ def test_linked_maps_and_what_the_screen_shows_are_chosen_in_code(store, tabs):
     with pytest.raises(ValueError, match="1 to 4 layers"):
         view(store.path, window="tab", block=False, layers=["snow"] * 5)
     assert "lonlat" in store._description["base"]  # the readout's longitude and latitude table
+
+
+def test_a_forced_resolution_warns_when_the_store_needs_more_tiles_than_the_viewer_holds(tmp_path, tabs):
+    grid = Grid(32611, (1.0, 0.0, 600000.0, 0.0, -1.0, 5000000.0), (2000, 2000))
+    store = Store.create(tmp_path / "big.zarr", base=(np.zeros((2000, 2000)), grid))
+    bands = [(np.full((2000, 2000), value), grid) for value in (0.1, 0.2, 0.3)]
+    store.add_layer("image", bands, kind="bands", band_names=["red", "green", "blue"])
+    # 1 m: 8 x 8 tiles of the ground, and of each of the 3 bands of the true colours
+    assert view_module.tiles_needed(store, "image:true colour", 1.0) == 4 * 64
+    assert view_module.tiles_needed(store, "image:green", 1.0) == 2 * 64
+    assert view_module.tiles_needed(store, None, 2.0) == 4 * 16  # the first layer after the ground, its first view
+    assert view_module.tiles_needed(store, ["base", "image:red"], 0.5) == 2 * 64  # the finest there is
+    with pytest.warns(UserWarning, match=r"needs about 256 tiles \(0.0 GB\) for the whole store; the viewer holds 128"):
+        server = view(store.path, window="tab", block=False, layer="image:true colour", resolution=1.0, tiles=128)
+        server.close()
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(tabs[-1]).query)["tiles"] == ["128"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # the default 512 holds it: no warning
+        view(store.path, window="tab", block=False, layer="image:true colour", resolution=1.0).close()
+    for wrong in (10, 5000, 1.5, True):
+        with pytest.raises(ValueError, match="tiles must be a whole number from 64 to 2048"):
+            view(store.path, window="tab", block=False, tiles=wrong)
