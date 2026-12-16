@@ -15,6 +15,8 @@ const TYPED_ARRAYS = {
   uint16: Uint16Array,
   int32: Int32Array,
   uint32: Uint32Array,
+  int64: BigInt64Array,
+  uint64: BigUint64Array,
   float32: Float32Array,
   float64: Float64Array,
 };
@@ -123,33 +125,31 @@ export class StoreReader {
    * shard doesn't exist. Read once (a request for the shard's last bytes) and kept.
    */
   async shardIndex(shardPath, tilesPerShard, signal = undefined) {
-    const kept = this.shardIndexes.get(shardPath);
-    if (kept !== undefined) {
+    let entry = this.shardIndexes.get(shardPath);
+    if (entry !== undefined) {
       this.shardIndexes.delete(shardPath); // most recently used goes last
-      this.shardIndexes.set(shardPath, kept);
-      return kept;
+      this.shardIndexes.set(shardPath, entry);
+    } else {
+      // one read per shard, shared by every tile waiting for it, so cancelling one tile never cancels it
+      entry = this.readShardIndex(shardPath, tilesPerShard).then(
+        (index) => {
+          if (this.shardIndexes.get(shardPath) === entry) this.shardIndexes.set(shardPath, index);
+          this.forgetOldIndexes();
+          return index;
+        },
+        (error) => {
+          this.shardIndexes.delete(shardPath); // a failed read is tried again next time
+          throw error;
+        },
+      );
+      this.shardIndexes.set(shardPath, entry);
     }
-    const reading = this.readShardIndex(shardPath, tilesPerShard, signal);
-    this.shardIndexes.set(shardPath, reading);
-    try {
-      const index = await reading;
-      if (this.shardIndexes.get(shardPath) === reading) {
-        this.shardIndexes.set(shardPath, index);
-      }
-      this.forgetOldIndexes();
-      return index;
-    } catch (error) {
-      this.shardIndexes.delete(shardPath); // a cancelled or failed read is tried again next time
-      throw error;
-    }
+    return whileWanted(entry, signal);
   }
 
-  async readShardIndex(shardPath, tilesPerShard, signal) {
+  async readShardIndex(shardPath, tilesPerShard) {
     const indexBytes = tilesPerShard * tilesPerShard * INDEX_ENTRY_BYTES + CHECKSUM_BYTES;
-    const response = await this.fetchFunction(this.address(shardPath), {
-      headers: { Range: `bytes=-${indexBytes}` },
-      signal,
-    });
+    const response = await this.fetchFunction(this.address(shardPath), { headers: { Range: `bytes=-${indexBytes}` } });
     this.requests += 1;
     if (response.status === 404) {
       return null;
@@ -173,4 +173,16 @@ export class StoreReader {
       this.shardIndexes.delete(oldest);
     }
   }
+}
+
+/** A value, or a promise of one, given up on (with an AbortError) if the signal says so first. */
+function whileWanted(value, signal) {
+  if (!signal) return value;
+  if (signal.aborted) return Promise.reject(new DOMException("the tile is no longer wanted", "AbortError"));
+  return Promise.race([
+    Promise.resolve(value),
+    new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(new DOMException("the tile is no longer wanted", "AbortError")), { once: true });
+    }),
+  ]);
 }

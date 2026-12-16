@@ -42,7 +42,7 @@ def store_tile(store, entry, row, col, band=None):
 
 
 def small_store(folder):
-    """A 700 x 600 store: terrain, snow with explicit levels, a 3-band image."""
+    """A 700 x 600 store: terrain, snow with explicit levels, a 3-band image, and counts kept exactly as int64."""
     rows, cols = np.mgrid[0:700, 0:600]
     grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (700, 600))
     terrain = 2000.0 + 300.0 * np.sin(cols / 90.0) * np.cos(rows / 70.0)
@@ -51,6 +51,8 @@ def small_store(folder):
     store.add_layer("snow", (np.where(terrain > 2100, 1.5, 0.2), grid), levels=[10, 30, 50])
     bands = [(1000.0 + rows, grid), (2000.0 + cols, grid), (3000.0 + rows + cols, grid)]
     store.add_layer("image", bands, kind="bands", band_names=["red", "green", "blue"])
+    counts = (rows.astype(np.int64) * 600 + cols) * 1_000_003 + 2**40  # beyond float32, and int64 in its precise copy
+    store.add_layer("counts", (counts, grid))
     return store
 
 
@@ -218,6 +220,14 @@ def main():
                 }
                 for band in (0, 2)
             ],
+        }
+        precise = zarr.open_array(store.path / layers["counts"]["precise"]["path"], mode="r")
+        expected["precise"] = {
+            "layer": "counts",
+            "dtype": str(precise.dtype),
+            "cells": {
+                f"{row},{col}": str(precise[row, col]) for row, col in ((0, 0), (17, 200), (255, 255), (300, 400))
+            },
         }
         views = {name: viewer.view_url for name, viewer in viewers.items()}
         line = json.dumps(

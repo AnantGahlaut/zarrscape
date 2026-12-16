@@ -369,6 +369,9 @@ def test_what_to_show_is_chosen_in_code_and_checked_against_the_store(store, tab
         ({"sun": (90, 120)}, "the sun's height is 0 to 90 degrees"),
         ({"exaggeration": 0}, "exaggeration must be a positive number"),
         ({"detail": -1}, "detail must be a positive number"),
+        ({"resolution": float("inf")}, "resolution must be a positive number"),
+        ({"exaggeration": float("nan")}, "exaggeration must be a positive number"),
+        ({"sun": (float("nan"), 30)}, "the sun's direction must be a number of degrees"),
     ):
         with pytest.raises(ValueError, match=message):
             view(store.path, window="tab", block=False, **options)

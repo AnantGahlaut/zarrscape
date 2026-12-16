@@ -349,6 +349,7 @@ async function main() {
       if (hole.odd > hole.expected) fail(`hole of ${name}: ${hole.odd} wrongly shaded pixels around it`);
     }
     if (!result.ready) fail("holes: never finished loading");
+    if (errors.length) fail(`holes: console errors: ${errors.slice(0, 2).join(" | ")}`);
 
     }
 

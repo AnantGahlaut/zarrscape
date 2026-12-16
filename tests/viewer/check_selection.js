@@ -1,7 +1,10 @@
 // Check the viewer's camera, patch choice and tile bookkeeping (camera.js, tiles.js, engine.js): pure maths, no
 // browser. Run: node tests/viewer/check_selection.js
 import { Camera, project } from "../../src/zarrscape/viewer/camera.js";
-import { colourPlan, Engine } from "../../src/zarrscape/viewer/engine.js";
+import { colourPlan } from "../../src/zarrscape/viewer/colours.js";
+import { Engine } from "../../src/zarrscape/viewer/engine.js";
+import { pythonText } from "../../src/zarrscape/viewer/format.js";
+import { TilePool } from "../../src/zarrscape/viewer/tilepool.js";
 import { chooseLevel, drawablePatches, makePatch, Patches, selectPatches, tilesCovering } from "../../src/zarrscape/viewer/tiles.js";
 
 const problems = [];
@@ -84,8 +87,9 @@ const close = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels:
 const deepest = Math.max(...close.map((patch) => patch.depth));
 expect(deepest === 19, `1 m above the ground, the finest patches are drawn (deepest ${deepest})`);
 expect(close.length <= 300, `close up: ${close.length} patches, within the budget`);
-// none of them is behind the camera or outside the view
-expect(close.every((patch) => patch.error > 0), "every chosen patch is in view");
+// only patches near what the camera sees are chosen (the rest of the 1,000 km scene is left out)
+const farthest = Math.max(...close.map((patch) => Math.hypot(...[0, 1].map((axis) => giant.bounds(patch)[axis] - 999_999.5))));
+expect(farthest < 50, `close up, a chosen patch starts ${farthest.toFixed(0)} m from the camera's target`);
 
 // with a small budget the blurriest patches are split first, and the budget holds
 const few = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-0.5, 0.5], budget: 40 });
@@ -186,19 +190,13 @@ function engineFor({ baseCell, baseShape, colourLayer, slots = 512 }) {
   const engine = Object.create(Engine.prototype);
   engine.baseCell = baseCell;
   engine.extent = [baseShape[1] * baseCell, baseShape[0] * baseCell];
-  engine.renderer = { slots, upload() {} };
+  engine.tiles = new TilePool({ reader: null, renderer: { slots, upload() {} } });
   engine.camera = new Camera();
   engine.options = {};
   engine.ground = { key: "base", levels: halvings(baseShape, baseCell) };
   engine.groundSource = { id: "base#", layer: engine.ground, band: null };
   engine.maps = [{ colour: { sources: [{ id: "colour#", layer: colourLayer, band: null }] } }];
   engine.setupPatches();
-  engine.pool = new Map();
-  engine.empty = new Set();
-  engine.freeSlots = Array.from({ length: slots }, (_, slot) => slots - 1 - slot);
-  engine.groundTiles = new Map();
-  engine.waiting = new Map();
-  engine.frame = 1;
   return engine;
 }
 function choose(engine, camera) {
@@ -260,26 +258,166 @@ function tilesWanted(engine, chosen) {
   const shape = [20000, 20000];
   const engine = engineFor({ baseCell: 3, baseShape: shape, colourLayer: { key: "snow", levels: levelsOf(shape, [3, 6, 15, 30, 60, 99]) } });
   const map = engine.maps[0];
-  for (const plan of [engine.tilePlan(map.colour.sources[0], makePatch(0, 0, 0))]) {
-    for (const tile of plan.tiles) engine.pool.set(tile.key, { slot: 0, used: 0 });
+  for (const source of [map.colour.sources[0], engine.groundSource]) {
+    for (const tile of engine.tilePlan(source, makePatch(0, 0, 0)).tiles) engine.tiles.onGpu.set(tile.key, { slot: 0, used: 0 });
   }
-  for (const tile of engine.tilePlan(engine.groundSource, makePatch(0, 0, 0)).tiles) engine.pool.set(tile.key, { slot: 0, used: 0 });
   expect(!engine.drawable(map, makePatch(0, 0, 0)), "60 km site: the whole-site patch needs over 2 x 2 tiles of 99 m");
   expect(!engine.ready(map, makePatch(0, 0, 0)), "60 km site: so it is never ready, even with some of its tiles held");
 }
 
-// the same tile arriving twice (a cancelled request that finished anyway) keeps every slot accounted for
+// the tile pool: a tile arriving twice (a cancelled request that finished anyway) keeps every slot accounted for;
+// the tile unused longest makes room; a tile that arrived but is no longer wanted is dropped, and said so
 {
-  const engine = engineFor({ baseCell: 1, baseShape: [512, 512], colourLayer: { key: "snow", levels: levelsOf([512, 512], [1]) }, slots: 4 });
+  const dropped = [];
+  const pool = new TilePool({ reader: null, renderer: { slots: 4, upload() {} }, onDrop: (key) => dropped.push(key) });
   const request = { source: { id: "colour#" } };
-  engine.wanted = new Map([["t", { request, priority: 0 }]]);
-  engine.arrived("t", request, new Int16Array(65536));
-  engine.uploadWaiting();
-  engine.arrived("t", request, new Int16Array(65536));
-  engine.uploadWaiting();
-  const held = new Set([...engine.pool.values()].map((entry) => entry.slot));
-  expect(engine.pool.size === 1, `a tile arriving twice is pooled once (${engine.pool.size})`);
-  expect(held.size + engine.freeSlots.length === 4, `a tile arriving twice: ${held.size + engine.freeSlots.length} of 4 slots accounted for`);
+  const wanted = (...keys) => new Map(keys.map((key, priority) => [key, { request, priority }]));
+  pool.wanted = wanted("t");
+  pool.received("t", request, new Int16Array(65536));
+  pool.upload();
+  pool.received("t", request, new Int16Array(65536));
+  pool.upload();
+  const slotsHeld = () => new Set([...pool.onGpu.values()].map((entry) => entry.slot)).size;
+  expect(pool.onGpu.size === 1, `a tile arriving twice is pooled once (${pool.onGpu.size})`);
+  expect(slotsHeld() + pool.freeSlots.length === 4, `a tile arriving twice: ${slotsHeld() + pool.freeSlots.length} of 4 slots accounted for`);
+  for (const [frame, key] of [[2, "a"], [3, "b"], [4, "c"]]) {
+    pool.frame = frame;
+    pool.wanted = wanted(key);
+    pool.received(key, request, new Int16Array(65536));
+    pool.upload();
+  }
+  pool.frame = 5;
+  pool.wanted = wanted("d");
+  pool.received("d", request, new Int16Array(65536));
+  pool.received("e", request, new Int16Array(65536)); // came, but nobody wants it now
+  pool.upload();
+  expect(pool.onGpu.has("d") && !pool.onGpu.has("t"), `the tile unused longest makes room (${[...pool.onGpu.keys()]})`);
+  expect(dropped.includes("t") && dropped.includes("e") && !pool.arrivals.has("e"), `dropped tiles are said so (${dropped})`);
+  expect(slotsHeld() + pool.freeSlots.length === 4, "after making room, every slot is accounted for");
+}
+
+// stored values are printed as Python (and numpy, for float32) prints them
+{
+  const vectors = [
+  [0.0, "float64", "0.0"],
+  [0.0, "float32", "0.0"],
+  [-0.0, "float64", "-0.0"],
+  [-0.0, "float32", "-0.0"],
+  [1.0, "float64", "1.0"],
+  [1.0, "float32", "1.0"],
+  [2.0, "float64", "2.0"],
+  [2.0, "float32", "2.0"],
+  [0.1, "float64", "0.1"],
+  [0.10000000149011612, "float32", "0.1"],
+  [1e-05, "float64", "1e-05"],
+  [9.999999747378752e-06, "float32", "1e-05"],
+  [1.5e-05, "float64", "1.5e-05"],
+  [1.4999999621068127e-05, "float32", "1.5e-05"],
+  [0.0001, "float64", "0.0001"],
+  [9.999999747378752e-05, "float32", "1e-04"],
+  [0.00012345, "float64", "0.00012345"],
+  [0.0001234499941347167, "float32", "0.00012345"],
+  [1e+16, "float64", "1e+16"],
+  [1.0000000272564224e+16, "float32", "1e+16"],
+  [1.5e+16, "float64", "1.5e+16"],
+  [1.5000000408846336e+16, "float32", "1.5e+16"],
+  [123456789.0, "float64", "123456789.0"],
+  [123456792.0, "float32", "1.2345679e+08"],
+  [1000000000000000.0, "float64", "1000000000000000.0"],
+  [999999986991104.0, "float32", "1e+15"],
+  [9999000000000000.0, "float64", "9999000000000000.0"],
+  [9998999545184256.0, "float32", "9.999e+15"],
+  [-3.25, "float64", "-3.25"],
+  [-3.25, "float32", "-3.25"],
+  [1e-300, "float64", "1e-300"],
+  [0.0, "float32", "0.0"],
+  [5e-324, "float64", "5e-324"],
+  [0.0, "float32", "0.0"],
+  [1.7976931348623157e+308, "float64", "1.7976931348623157e+308"],
+  [245803389779403.84, "float64", "245803389779403.84"],
+  [245803394269184.0, "float32", "2.458034e+14"],
+  [-2211253768264620.5, "float64", "-2211253768264620.5"],
+  [-6062.4189453125, "float32", "-6062.419"],
+  [898.4409533410522, "float64", "898.4409533410522"],
+  [1795267472916480.0, "float32", "1.7952675e+15"],
+  [670.6148272166868, "float64", "670.6148272166868"],
+  [-1.3088962077745236e-05, "float32", "-1.3088962e-05"],
+  [-0.8217251674553452, "float64", "-0.8217251674553452"],
+  [7036440.0, "float32", "7.03644e+06"],
+  [-602.6936048772891, "float64", "-602.6936048772891"],
+  [-6385144805982208.0, "float32", "-6.385145e+15"],
+  [7.117094458645925e-06, "float64", "7.117094458645925e-06"],
+  [-0.0004593738995026797, "float32", "-0.0004593739"],
+  [4.820524451282704, "float64", "4.820524451282704"],
+  [-9264741.0, "float32", "-9.264741e+06"],
+  [6.252759187043413e-05, "float64", "6.252759187043413e-05"],
+  [-698306720169984.0, "float32", "-6.983067e+14"],
+  [5835010120707.389, "float64", "5835010120707.389"],
+  [-67764023296.0, "float32", "-6.7764023e+10"],
+  [1372964029214.6694, "float64", "1372964029214.6694"],
+  [-9.281076017941814e-06, "float32", "-9.281076e-06"],
+  [-2.4826131233128534e+17, "float64", "-2.4826131233128534e+17"],
+  [-0.009336688555777073, "float32", "-0.009336689"],
+  [-6.769250519518872, "float64", "-6.769250519518872"],
+  [1494401548288.0, "float32", "1.4944015e+12"],
+  [55852.66304213887, "float64", "55852.66304213887"],
+  [2.8098709137225342e-08, "float32", "2.809871e-08"],
+  [250198545049676.66, "float64", "250198545049676.66"],
+  [0.33259767293930054, "float32", "0.33259767"],
+  [45604036818738.305, "float64", "45604036818738.305"],
+  [71959633920.0, "float32", "7.195963e+10"],
+  [-7800.575202365434, "float64", "-7800.575202365434"],
+  [-597687168.0, "float32", "-5.976872e+08"],
+  [5929444103991506.0, "float64", "5929444103991506.0"],
+  [381220.9375, "float32", "381220.94"],
+  [-45080188022254.8, "float64", "-45080188022254.8"],
+  [-0.00021966615167912096, "float32", "-0.00021966615"],
+  [3117458978.695988, "float64", "3117458978.695988"],
+  [-61943373824.0, "float32", "-6.1943374e+10"],
+  [-69608707178.09637, "float64", "-69608707178.09637"],
+  [9757400118591488.0, "float32", "9.7574e+15"],
+  [-2.3581304935187286, "float64", "-2.3581304935187286"],
+  [827.1941528320312, "float32", "827.19415"],
+  [1.9669073752691978e+17, "float64", "1.9669073752691978e+17"],
+  [-9.701874137143706e+17, "float32", "-9.701874e+17"],
+  [0.00770654829585222, "float64", "0.00770654829585222"],
+  [1.1515812873840332, "float32", "1.1515813"],
+  [832609409.396734, "float64", "832609409.396734"],
+  [-0.0003964549978263676, "float32", "-0.000396455"],
+  [-7.66245658068323e-05, "float64", "-7.66245658068323e-05"],
+  [131253806301184.0, "float32", "1.3125381e+14"],
+  [4.315851101322896, "float64", "4.315851101322896"],
+  [-37074591744.0, "float32", "-3.707459e+10"],
+  [1106032466857.5405, "float64", "1106032466857.5405"],
+  [6886787072.0, "float32", "6.886787e+09"],
+  [-186768.15771790544, "float64", "-186768.15771790544"],
+  [-7.7025017738342285, "float32", "-7.702502"],
+  [-0.0004884020047763289, "float64", "-0.0004884020047763289"],
+  [-67365794480128.0, "float32", "-6.7365794e+13"],
+  [0.47843388021896915, "float64", "0.47843388021896915"],
+  [3.783765256044544e+16, "float32", "3.7837653e+16"],
+  [726845387056.5685, "float64", "726845387056.5685"],
+  [-7.050937966823767e-08, "float32", "-7.050938e-08"],
+  [-5.973502700279571e-07, "float64", "-5.973502700279571e-07"],
+  [-7.053577277815748e-09, "float32", "-7.0535773e-09"],
+  [4321158033894099.0, "float64", "4321158033894099.0"],
+  [66.80191802978516, "float32", "66.80192"],
+  [-78155601.29791248, "float64", "-78155601.29791248"],
+  [2.726643621997482e-08, "float32", "2.7266436e-08"],
+  [-2.876147079197258e-06, "float64", "-2.876147079197258e-06"],
+  [-0.0017405187245458364, "float32", "-0.0017405187"],
+  [-4.10166611871354, "float64", "-4.10166611871354"],
+  [770.5297241210938, "float32", "770.5297"],
+  [3.1825966454947397e-07, "float64", "3.1825966454947397e-07"],
+  [5.211532538851316e-09, "float32", "5.2115325e-09"],
+  [5.540750513964721, "float64", "5.540750513964721"],
+  [-705285370937344.0, "float32", "-7.052854e+14"],
+  [-5.438681258253646e-09, "float64", "-5.438681258253646e-09"],
+  [-49194692608.0, "float32", "-4.9194693e+10"],
+  [-732429.6505156236, "float64", "-732429.6505156236"]
+  ];
+  const wrong = vectors.filter(([value, dtype, python]) => pythonText(value, dtype) !== python);
+  expect(wrong.length === 0, `values printed unlike Python: ${JSON.stringify(wrong.slice(0, 3).map(([value, dtype, python]) => [value, dtype, python, pythonText(value, dtype)]))}`);
 }
 
 // a band without a colour range (no valid data) gets one from its statistics, or 0 to 1

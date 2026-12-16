@@ -71,6 +71,18 @@ async function main() {
     }
     if (plain.shardIndexes.size > 2) problems.push(`${plain.shardIndexes.size} shard indexes kept, not at most 2`);
 
+    // a precise copy of int64 values reads exactly (as BigInt), as Python reads it
+    const exact = new StoreReader(store);
+    await exact.open();
+    const counts = exact.layer(expected.precise.layer);
+    if (counts.precise?.dtype !== expected.precise.dtype) problems.push(`the counts' precise copy is ${counts.precise?.dtype}, not ${expected.precise.dtype}`);
+    for (const [place, want] of Object.entries(expected.precise.cells)) {
+      const [row, col] = place.split(",").map(Number);
+      const tile = await exact.tile(counts.precise, Math.floor(row / 256), Math.floor(col / 256));
+      const got = String(tile[(row % 256) * 256 + (col % 256)]);
+      if (got !== want) problems.push(`int64 cell (${row}, ${col}): got ${got}, Python reads ${want}`);
+    }
+
     // an empty tile inside a shard that exists (its index entry is 2^64 - 1): no data, and no error
     const scene = new StoreReader(giant);
     await scene.open();
@@ -84,10 +96,23 @@ async function main() {
     await again.open();
     const level = again.layer(want.layer).levels[want.level];
     const controller = new AbortController();
-    const cancelled = again.tile(level, want.row, want.col, null, controller.signal);
-    controller.abort();
-    const outcome = await cancelled.then(() => "read", (error) => error.name);
-    if (outcome !== "AbortError" && outcome !== "read") problems.push(`a cancelled read failed with ${outcome}`);
+    controller.abort(); // cancelled before its shard's index arrived
+    const outcome = await again.tile(level, want.row, want.col, null, controller.signal).then(() => "read", (error) => error.name);
+    if (outcome !== "AbortError") problems.push(`a cancelled read ended with ${outcome}, not AbortError`);
+    // cancelling one tile doesn't fail another tile waiting for the same shard's index
+    const other = new StoreReader(store);
+    await other.open();
+    const otherLevel = other.layer(want.layer).levels[want.level];
+    const first = new AbortController();
+    const cancelledFirst = other.tile(otherLevel, want.row, want.col, null, first.signal);
+    const second = other.tile(otherLevel, want.row, want.col, null);
+    first.abort();
+    const firstOutcome = await cancelledFirst.then(() => "read", (error) => error.name);
+    const secondSummary = summary(await second);
+    if (firstOutcome !== "AbortError") problems.push(`the first, cancelled read ended with ${firstOutcome}`);
+    if (JSON.stringify(secondSummary) !== JSON.stringify({ sum: want.sum, no_data: want.no_data, cells: want.cells })) {
+      problems.push(`a tile sharing a shard index with a cancelled one read wrongly: ${JSON.stringify(secondSummary)}`);
+    }
     const retried = summary(await again.tile(level, want.row, want.col));
     if (JSON.stringify(retried) !== JSON.stringify({ sum: want.sum, no_data: want.no_data, cells: want.cells })) {
       problems.push(`a cancelled tile read wrongly when asked for again: ${JSON.stringify(retried)}`);

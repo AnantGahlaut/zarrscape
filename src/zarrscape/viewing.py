@@ -14,6 +14,7 @@ without windows) and the server stops.
 
 import contextlib
 import logging
+import math
 import os
 import shutil
 import socket
@@ -261,6 +262,8 @@ def view_options(
         raise ValueError(f"shading must be one of {', '.join(SHADINGS)}; got {shading!r}")
     if sun is not None:
         direction, height = (float(value) for value in sun)
+        if not math.isfinite(direction):
+            raise ValueError(f"the sun's direction must be a number of degrees; got {direction!r}")
         if not 0 <= height <= 90:
             raise ValueError(f"the sun's height is 0 to 90 degrees above the horizon; got {height:g}")
         options["shading"] = shading or "sun"
@@ -273,7 +276,7 @@ def view_options(
         options["light"] = f"{light:g}"
     for name, value in (("exaggeration", exaggeration), ("resolution", resolution), ("detail", detail)):
         if value is not None:
-            if not value > 0:
+            if not (value > 0 and math.isfinite(value)):
                 raise ValueError(f"{name} must be a positive number; got {value!r}")
             options[name] = f"{float(value):g}"
     if tiles is not None:

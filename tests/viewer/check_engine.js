@@ -1,7 +1,8 @@
 // The viewer engine's headless check: in Chrome, zoom from the whole 1,000 km giant scene down to
 // its 1 cm cells along a scripted camera path, and the same on the synthetic site. Passes when the finest level is
-// drawn at the end, the picture is covered, no frame takes over 100 ms after the first second (asserted on a real
-// GPU; reported only under software rendering, as on CI machines), no tile is fetched over and over, there are no
+// drawn at the end, the picture is covered, no frame takes over 100 ms after the first second (drawing and the gaps
+// between frames, asserted on a real GPU; reported only under software rendering, as on CI machines, where the CPU
+// does the GPU's work), no tile is fetched over and over, there are no
 // errors, and the precision probe passes: on the GPU, the 2 cm line where two 1 cm tiles meet at the far corner of
 // the scene is drawn exactly where it is, with the tile's own colour 5 cm away, the same in two frames.
 // Run: node tests/viewer/check_engine.js
@@ -45,12 +46,12 @@ const CAMERA_PATH = `async (spec) => {
   }
   // what was still pending, if it never finished
   const pending = {
-    inFlight: engine.inFlight.size,
+    loading: engine.tiles.loading.size,
+    queued: engine.tiles.arrivals.size,
     chosen: engine.stats.chosen,
     drawn: engine.stats.drawn,
     undrawable: engine.stats.undrawable,
-    failing: engine.stats.failing,
-    waiting: [...engine.wanted.keys()].filter((key) => !engine.pool.has(key) && !engine.empty.has(key)).length,
+    ...engine.tiles.pending(),
   };
   const closeCovered = coverage((await picture(engine)).data);
   const renderTimes = engine.stats.frames.filter((frame) => frame.at > startedAt + 1000).map((frame) => frame.ms);
@@ -140,7 +141,7 @@ async function checkScene(chrome, name, url, spec, problems) {
     if (result.deepest !== result.maxDepth) fail(`the deepest patch drawn is ${result.deepest}, not the finest (${result.maxDepth})`);
     if (Math.abs(result.cell - spec.finestCell) > spec.finestCell * 1e-9) fail(`the drawn cells are ${result.cell} m, not ${spec.finestCell} m`);
     if (result.mostFetches > 3) fail(`one tile was fetched ${result.mostFetches} times (tiles are fetched over and over)`);
-    if (result.slowestRender > 100) fail(`a frame took ${result.slowestRender.toFixed(0)} ms to draw (over 100 ms)`);
+    if (!result.software && result.slowestRender > 100) fail(`a frame took ${result.slowestRender.toFixed(0)} ms to draw (over 100 ms)`);
     if (!result.software && result.slowestFrameGap > 100) fail(`frames came ${result.slowestFrameGap.toFixed(0)} ms apart (over 100 ms)`);
     if (result.engineErrors.length) fail(`engine errors: ${result.engineErrors.slice(0, 3).join(" | ")}`);
     if (page.errors.length) fail(`console errors: ${page.errors.slice(0, 3).join(" | ")}`);
