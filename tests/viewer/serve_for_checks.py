@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import zarr
+from pyproj import Transformer
 
 import zarrscape as zs
 from zarrscape.examples import giant_scene_server, synthetic
@@ -135,13 +136,48 @@ def flat_map_store(folder):
     return zs.Store.create(Path(folder) / "flat_map.zarr", base=(depth, grid), base_kind="continuous", title="Flat map")
 
 
+READOUT_CELLS = ((1000, 1000), (612, 1388))  # (row, col) of 2 m cells of the synthetic site whose values are checked
+
+
+def readout_values(site):
+    """What the tap readout must show at a few cells of the synthetic site, from Python: the precise values (and how
+    Python prints them), the band layer's values, its index, and the place's longitude and latitude."""
+    transform = Transformer.from_crs(site.grid.crs, "EPSG:4326", always_xy=True)
+    cells = []
+    for row, col in READOUT_CELLS:
+        image_row, image_col = row // 5, col // 5  # the image's 10 m cell
+        bands = [float(site.read("image", band=name)[image_row, image_col]) for name in ("red", "green", "blue", "nir")]
+        red, nir = bands[0], bands[3]
+        x = site.grid.transform[2] + (col + 0.5) * 2.0
+        y = site.grid.transform[5] - (row + 0.5) * 2.0
+        lon, lat = transform.transform(x, y)
+        cells.append(
+            {
+                "east": (col + 0.5) * 2.0,
+                "south": (row + 0.5) * 2.0,
+                "snow": float(site.read("snow@2021-03-15", precise=True)[row, col]),
+                "snow_text": str(site.read("snow@2021-03-15", precise=True)[row, col]),
+                "height": float(site.read("base", precise=True)[row, col]),
+                "landcover": int(site.read("landcover")[row, col]),
+                "bands": bands,
+                "index": (nir - red) / (nir + red),
+                "lon": lon,
+                "lat": lat,
+            }
+        )
+    return cells
+
+
 def main():
     folder = tempfile.mkdtemp()
     store = small_store(folder)
     giant = giant_scene_server()
     viewers = {"giant": zs.serve(giant.url)}
+    readouts = []
     if "--synthetic" in sys.argv:
-        viewers["synthetic"] = zs.serve(synthetic(Path(folder) / "synthetic.zarr"))
+        site = synthetic(Path(folder) / "synthetic.zarr")
+        viewers["synthetic"] = zs.serve(site)
+        readouts = readout_values(site)
     if "--pictures" in sys.argv:
         viewers["plane"] = zs.serve(plane_store(folder))
         viewers["flat_map"] = zs.serve(flat_map_store(folder))
@@ -184,7 +220,9 @@ def main():
             ],
         }
         views = {name: viewer.view_url for name, viewer in viewers.items()}
-        line = json.dumps({"giant": giant.url, "store": served.store_url, "views": views, "expected": expected})
+        line = json.dumps(
+            {"giant": giant.url, "store": served.store_url, "views": views, "expected": expected, "readouts": readouts}
+        )
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
         sys.stdin.read()  # serve until the check closes our input

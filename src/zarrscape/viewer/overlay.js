@@ -50,11 +50,7 @@ export function createOverlay(root, engine, options) {
       mapBox.dataset.map = String(index);
       if (pickers) mapBox.appendChild(picker(index));
       if (options.legend) mapBox.appendChild(legend(engine, map));
-      if (options.info) {
-        const info = infoLine(engine, map, !pickers);
-        info.dataset.data = info.textContent;
-        mapBox.appendChild(info);
-      }
+      if (options.info) mapBox.appendChild(infoLine(engine, map, !pickers));
       box.insertBefore(mapBox, compass);
       return mapBox;
     });
@@ -169,7 +165,8 @@ export function createOverlay(root, engine, options) {
       if (!info) return;
       const shown = shownCell(engine, map, target);
       const dataCell = (map.colour.view === VIEW_HEIGHT ? engine.ground : map.layer).levels[0].cell;
-      const text = shown !== null && shown > dataCell * (1 + 1e-9) ? `showing ${lengthText(shown)} · ${info.dataset.data}` : info.dataset.data;
+      const showing = shown !== null && shown > dataCell * (1 + 1e-9) ? `showing ${lengthText(shown)} · ` : "";
+      const text = info.dataset.name + showing + info.dataset.cells;
       if (info.textContent !== text) info.textContent = text;
     });
     const centre = engine.screenPoint(target, 0);
@@ -344,7 +341,19 @@ function infoLine(engine, map, withName) {
   if (terrainCell === undefined || Math.abs(colourCell - terrainCell) < 1e-9) parts.push(lengthText(colourCell));
   else parts.push(`colour ${lengthText(colourCell)}`, `terrain ${lengthText(terrainCell)}`);
   if (engine.options.resolution > 0) parts.push(`forced ${lengthText(engine.options.resolution)}`);
-  return textElement("div", "info panel", parts.join(" · "));
+  const line = textElement("div", "info panel", parts.join(" · "));
+  // the name part and the cells part, kept apart so the cells drawn can go between them as the view changes
+  const named = withName ? parts.length - cellParts(engine, layer) : 0;
+  line.dataset.name = named ? `${parts.slice(0, named).join(" · ")} · ` : "";
+  line.dataset.cells = parts.slice(named).join(" · ");
+  return line;
+}
+
+/** How many parts of a map's text describe its cell sizes (one, or colour and terrain), and a forced size. */
+function cellParts(engine, layer) {
+  const terrainCell = engine.ground?.levels[0].cell;
+  const same = terrainCell === undefined || Math.abs(layer.levels[0].cell - terrainCell) < 1e-9;
+  return (same ? 1 : 2) + (engine.options.resolution > 0 ? 1 : 0);
 }
 
 /** The longest round length (1, 2 or 5 times a power of ten metres) between two lengths. */

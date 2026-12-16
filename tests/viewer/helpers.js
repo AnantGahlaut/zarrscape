@@ -153,7 +153,17 @@ export async function openPage(port, url, { before = null } = {}) {
     socket.close();
     return fetch(`http://127.0.0.1:${port}/json/close/${target.id}`).catch(() => null);
   };
-  return { run, errors, missing, close };
+  /** Press and release the mouse at a point, or drag it along points (CSS pixels from the page's top-left). */
+  const mouse = async (points, { button = "left" } = {}) => {
+    const [first, ...rest] = points;
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: first[0], y: first[1], button, buttons: 1, clickCount: 1 });
+    for (const [x, y] of rest) {
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button, buttons: 1 });
+    }
+    const [x, y] = points.at(-1);
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: 1 });
+  };
+  return { run, send, mouse, errors, missing, close };
 }
 
 /** Code for the pages, as text to put into a page function: waiting for the engine, reading the picture. */
