@@ -40,9 +40,13 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
   const sandbox = process.env.CI && process.platform === "linux" ? ["--no-sandbox"] : [];
   // CHROME_ARGS adds flags, e.g. "--use-angle=swiftshader" to draw in software here as CI machines do
   const extra = process.env.CHROME_ARGS ? process.env.CHROME_ARGS.split(" ").filter(Boolean) : [];
+  // on a CI machine without a GPU, Chrome draws in software on every core; at low priority it leaves the test's
+  // tile servers (Python) the time they need, so tiles arrive as they would on a real machine
+  const lowPriority = process.env.CI && process.platform === "linux";
   const process_ = spawn(
-    chrome,
+    lowPriority ? "nice" : chrome,
     [
+      ...(lowPriority ? ["-n", "15", chrome] : []),
       ...sandbox,
       ...extra,
       "--headless=new",
