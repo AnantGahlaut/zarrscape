@@ -1,6 +1,6 @@
 """The store: a folder of layers on one base grid, each a pyramid of int16 tiles, written as Zarr v3 with sharding.
 
-Layout (see ``docs/format.md`` and TASKS.md A3)::
+Layout (the format is described in ``docs/format.md``)::
 
     site.zarr/
       zarr.json            the root group, with Zarr's consolidated metadata
@@ -80,7 +80,7 @@ SAMPLE_SIZE = 1_000_000  # cells sampled for the colour statistics (min and max 
 PIECE_SIZE = 4096  # a worker reads, packs and writes this many cells per side at a time
 BYTES_PER_PIECE_CELL = 40  # a worker's peak memory per cell of its piece (measured: about 32 bytes)
 # a layer whose scanned values fit in this much memory (and in an eighth of the machine's) is read only once: the scan
-# keeps its blocks for level 0 (PLAN D32); a bigger layer is read again, piece by piece, in bounded memory
+# keeps its blocks for level 0; a bigger layer is read again, piece by piece, in bounded memory
 KEEP_SCAN_BYTES = 2 * 1024**3
 EMPTY_TILE = 2**64 - 1  # a sharding-index entry for a tile that isn't stored
 PART_SOURCE_CELLS = 16_777_216  # explicit levels read level 0 in parts of at most this many cells
@@ -172,7 +172,7 @@ class Store:
         label: str | None = None,
         workers: int | None = None,
     ) -> "Store":
-        """Make a new store with its base map (PLAN 1b).
+        """Make a new store with its base map.
 
         If a store at ``path`` was being created and stopped part-way (no layers yet), calling ``create`` again with
         the same arguments finishes it.
@@ -187,15 +187,15 @@ class Store:
         base_kind : str, default "terrain"
             The base's kind. A terrain base becomes the 3D ground.
         crs : default "auto"
-            The store's CRS, always projected in metres (PLAN D18): "auto" = the file's own when it is in metres,
-            else the local UTM zone (degrees and feet, PLAN D20); "native" = the file's own; or any EPSG code / WKT.
+            The store's CRS, always projected in metres: "auto" = the file's own when it is in metres,
+            else the local UTM zone (degrees and feet); "native" = the file's own; or any EPSG code / WKT.
         resolution : default "native"
             The base's cell size: "native" (the file's own; after a reprojection, GDAL's suggestion rounded down to
-            1, 2, 2.5 or 5 x 10^n m, PLAN D19), metres, ``"2x"`` (coarser than native) or ``"1/2"`` (finer).
+            1, 2, 2.5 or 5 x 10^n m), metres, ``"2x"`` (coarser than native) or ``"1/2"`` (finer).
         bounds : (xmin, ymin, xmax, ymax), optional
             Crop to this area, in ``bounds_crs``.
         bounds_crs : default "store"
-            The CRS of ``bounds``: "store" (the store's CRS), "lonlat", or any EPSG code / WKT (PLAN D23).
+            The CRS of ``bounds``: "store" (the store's CRS), "lonlat", or any EPSG code / WKT.
         resampling : str, default "auto"
             How the file is mapped onto the base grid when it moves (section 1c): "auto" (bilinear going finer,
             average going coarser; nearest / mode for categories) or any GDAL method name.
@@ -207,8 +207,7 @@ class Store:
             The values' units (a label): "file" = the file's unit tag, else the kind's. Terrain is always metres.
         vertical_units : str, default "file"
             Terrain only: the height unit ("m", "ft", "us-ft", ...); heights in feet become metres. "file" reads
-            the band's unit tag or the vertical CRS; when neither says and the map is in feet, it is an error
-            (PLAN D21).
+            the band's unit tag or the vertical CRS; when neither says and the map is in feet, it is an error.
         scale, offset, title, precision, precise, transform, label, workers
             As in :meth:`add_layer`; ``title`` is shown by the viewer.
         overwrite : bool, default False
@@ -217,10 +216,10 @@ class Store:
         tiles_per_shard : int, default 64
             The most tiles per shard side (a power of two): 64 gives shards of up to 16,384 cells a side. Each array
             uses the largest size up to this that still gives it at least 16 shards, so small arrays are written by
-            many workers at once (PLAN D30); smaller shards mean more files.
+            many workers at once; smaller shards mean more files.
         compression_level : int, default 1
             gzip level, 1 (fast, larger) to 9 (slow, smaller). Level 1 compresses about 5 x faster than 6 and its
-            files are only 1-3 % bigger (PLAN D31).
+            files are only 1-3 % bigger.
 
         Returns
         -------
@@ -441,7 +440,7 @@ class Store:
         workers: int | None = None,
         resume: bool = True,
     ) -> None:
-        """Add a layer on top of the base (PLAN 1b).
+        """Add a layer on top of the base.
 
         Parameters
         ----------
@@ -457,7 +456,7 @@ class Store:
         kind : str, default "continuous"
             terrain, continuous, difference, coherence, fraction, phase, categorical or bands; it sets the defaults.
             Phase values outside -pi to pi are wrapped into that range (the same angles). Categorical values must be
-            whole numbers. "bands" keeps several bands (PLAN D29): its ``source`` is a multi-band file or URL, a 3D
+            whole numbers. "bands" keeps several bands: its ``source`` is a multi-band file or URL, a 3D
             DataArray, or a list of single-band sources (paths, URLs, ``(path, band)``, ``(array, Grid)``); each band
             gets its own int16 step and statistics.
         resolution : default "base"
@@ -504,9 +503,9 @@ class Store:
         precision : float or "auto"
             The int16 step for the display tiles (``zarrscape.kinds.pick_scale``).
         precise : bool, optional
-            Keep a full-precision copy of level 0 (PLAN D14): the source's own values and type when nothing changes
+            Keep a full-precision copy of level 0: the source's own values and type when nothing changes
             them (an exact copy, or a method that keeps source values), else floats. Default: yes, except for band
-            layers (PLAN D29), whose copy (if asked for) is float64 with NaN for no data, whatever the files' type.
+            layers, whose copy (if asked for) is float64 with NaN for no data, whatever the files' type.
         transform : callable, optional
             A function applied to every block of values (after ``scale`` and ``offset``); it isn't saved with the
             store, so a rebuild needs it again.
@@ -846,7 +845,7 @@ class Store:
             raise
 
     def _swap_in(self, layer: dict[str, Any]) -> None:
-        """Put a rebuilt layer in place of the old one (PLAN D24).
+        """Put a rebuilt layer in place of the old one.
 
         The old folder moves aside, the new one moves in and the description is updated; if any of that fails, the
         old layer is put back. The old folder is deleted only once the new layer is listed.
@@ -936,7 +935,7 @@ class Store:
         Every layer is rebuilt onto the new base; a layer at the "base" resolution follows it, and one that chose
         its own cells keeps them (they must still be a whole multiple or fraction of the base's). Every layer's new
         grid and levels are checked before anything is built. The new store is written beside this one
-        (``<path>.rebuild``) and swapped in when it is finished; only then is the old one deleted (PLAN D24). A
+        (``<path>.rebuild``) and swapped in when it is finished; only then is the old one deleted. A
         rebuild stopped part-way resumes when it is run again.
 
         Parameters
@@ -1473,8 +1472,8 @@ class _LayerBuilder:
     """Build one layer: scan it, write level 0 (+ precise copy), then each coarser level, shard by shard.
 
     A layer has one or more bands. Blocks are always handled as (band, rows, cols); a single-band layer's arrays are
-    2D (rows, cols), a band layer's are 3D (band, rows, cols) with one band per tile (PLAN D29). Each level has its
-    own shard size (PLAN D30), so a medium-sized layer still spreads over every worker.
+    2D (rows, cols), a band layer's are 3D (band, rows, cols) with one band per tile. Each level has its
+    own shard size, so a medium-sized layer still spreads over every worker.
     """
 
     def __init__(
@@ -1523,7 +1522,7 @@ class _LayerBuilder:
         self.class_values: list[float] = []
         self.fingerprints: list[str] = []
         self.progress_lock = threading.Lock()
-        # the scan's blocks, kept for level 0 when the whole layer fits (PLAN D32); the source's own values are kept
+        # the scan's blocks, kept for level 0 when the whole layer fits; the source's own values are kept
         # too only for an integer precise copy (a float one is made from the prepared values)
         self.keep_source = precise_dtype is not None and np.issubdtype(precise_dtype, np.integer)
         cell_bytes = self.band_count * (8 + (np.dtype(values.dtype).itemsize if self.keep_source else 0))
@@ -2090,7 +2089,7 @@ def _add_tiles(
 
 
 def _tiles_per_shard(shape: tuple[int, int], largest: int) -> int:
-    """Choose an array's tiles per shard: enough shards to keep every worker busy (PLAN D30).
+    """Choose an array's tiles per shard: enough shards to keep every worker busy.
 
     The largest power of two up to ``largest`` that still gives at least 16 shards, and at least 1.
 
@@ -2500,7 +2499,7 @@ def _in_parallel[Item, Result](
 
 
 def _default_workers(piece_size: int, bands: int = 1) -> int:
-    """Choose the worker count: the CPU count - 1, but no more than fit in half the machine's memory (PLAN D22).
+    """Choose the worker count: the CPU count - 1, but no more than fit in half the machine's memory.
 
     A worker holds one piece of every band at once.
     """

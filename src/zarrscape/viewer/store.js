@@ -1,4 +1,4 @@
-// Reading a zarrscape store over HTTP, the way the viewer does (TASKS.md A3): zarrscape.json first, then each
+// Reading a zarrscape store over HTTP, the way the viewer does: zarrscape.json first, then each
 // shard's index once (a request for its last bytes), then single tiles by byte range, unzipped in the browser.
 // Runs in browsers and in Node (both have fetch and DecompressionStream), so the checks can test it directly.
 
@@ -7,6 +7,17 @@ export const NO_DATA = -32768;
 const INDEX_ENTRY_BYTES = 16; // per tile: offset and length, two little-endian 64-bit numbers
 const CHECKSUM_BYTES = 4; // the index's crc32c, after the entries
 const EMPTY_WORD = 0xffffffff; // an empty tile's offset and length are 2^64 - 1: every 32-bit half is all ones
+// the element types a tile can hold (display tiles are int16; a precise copy keeps its source's type)
+const TYPED_ARRAYS = {
+  int8: Int8Array,
+  uint8: Uint8Array,
+  int16: Int16Array,
+  uint16: Uint16Array,
+  int32: Int32Array,
+  uint32: Uint32Array,
+  float32: Float32Array,
+  float64: Float64Array,
+};
 
 /** A store's description and tiles, read over HTTP. */
 export class StoreReader {
@@ -52,14 +63,16 @@ export class StoreReader {
   }
 
   /**
-   * Read one tile: 256 x 256 int16 codes (row by row), or null when the tile holds no data.
-   * @param {object} level a level entry of the layer (path, shape, tiles_per_shard)
+   * Read one tile: 256 x 256 values (row by row; int16 codes for display tiles), or null when it holds no data.
+   * @param {object} level a level entry of the layer (path, shape, tiles_per_shard), or its precise copy (with dtype)
    * @param {number} row the tile's row in the level
    * @param {number} col the tile's column in the level
    * @param {number|null} [band] the band of a band layer (null for one-band layers)
    * @param {AbortSignal} [signal] to cancel a tile no longer wanted
    */
   async tile(level, row, col, band = null, signal = undefined) {
+    const Typed = TYPED_ARRAYS[level.dtype || "int16"];
+    if (!Typed) throw new Error(`tiles of type ${level.dtype} can't be read`);
     const tilesPerShard = level.tiles_per_shard;
     const shardRow = Math.floor(row / tilesPerShard);
     const shardCol = Math.floor(col / tilesPerShard);
@@ -99,10 +112,10 @@ export class StoreReader {
     const unzipped = await new Response(
       new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip")),
     ).arrayBuffer();
-    if (unzipped.byteLength !== TILE_SIZE * TILE_SIZE * 2) {
+    if (unzipped.byteLength !== TILE_SIZE * TILE_SIZE * Typed.BYTES_PER_ELEMENT) {
       throw new Error(`tile ${shardPath} (${row}, ${col}): unzipped to ${unzipped.byteLength} bytes`);
     }
-    return new Int16Array(unzipped); // the tiles are little-endian, as every browser's typed arrays are
+    return new Typed(unzipped); // the tiles are little-endian, as every browser's typed arrays are
   }
 
   /**

@@ -1,4 +1,4 @@
-"""The local server (WP6): a store and the viewer, answered as cloud storage answers."""
+"""The local server: a store and the viewer, answered as cloud storage answers."""
 
 import http.client
 import socket
@@ -190,8 +190,8 @@ def test_viewer_pages_are_counted_while_they_are_open(store):
         response.close()  # the page is closed (the response holds the connection too)
         page.close()
         deadline = time.monotonic() + 10
-        while server.viewers and time.monotonic() < deadline:
-            time.sleep(0.05)
+        while (server.viewers or server.unviewed_for() == 0) and time.monotonic() < deadline:
+            time.sleep(0.05)  # the clock may not have ticked yet (it moves in ~15 ms steps on Windows)
         assert server.viewers == 0 and server.unviewed_for() > 0
 
 

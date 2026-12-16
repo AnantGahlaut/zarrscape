@@ -45,6 +45,8 @@ export function attachControls(canvas, engine, handlers = {}) {
     canvas.setPointerCapture(event.pointerId);
     const [x, y] = local(event);
     pointers.set(event.pointerId, { x, y, button: event.button, shift: event.shiftKey });
+    const ray = engine.viewRay(x, y);
+    if (ray) engine.lastMap = ray.map; // the layer list drapes its choice on the map last touched
     press = pointers.size === 1 ? { id: event.pointerId, x, y, at: performance.now() } : null;
     turning = false;
     const panning = pointers.size === 1 && (event.button === 2 || event.shiftKey);

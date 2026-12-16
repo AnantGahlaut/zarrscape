@@ -69,7 +69,7 @@ import zarrscape.store
 from zarrscape.grid import Grid
 from zarrscape.store import Store
 
-zarrscape.store.KEEP_SCAN_BYTES = 0  # level 0 reads the source again, so a read can crash it (PLAN D32)
+zarrscape.store.KEEP_SCAN_BYTES = 0  # level 0 reads the source again, so a read can crash it
 
 
 class Crashing:
@@ -172,7 +172,7 @@ def test_xarray_opens_a_layer_with_its_levels_decoded(store):
 
 
 def tile_from_shard_bytes(store_path, level, tile_row, tile_col, band=None):
-    """Read one tile the way the viewer does, from zarrscape.json's rules alone (TASKS.md A3).
+    """Read one tile the way the viewer does, from zarrscape.json's rules alone.
 
     The shard is "<path>/c/[<band>/]<shard row>/<shard col>"; its index sits at the end: (offset, nbytes) as
     uint64 per tile in C order, then 4 bytes of crc32c; a tile is gzip'd little-endian int16, 256 x 256.
@@ -937,7 +937,7 @@ def test_a_layer_that_fits_in_memory_is_read_once_and_a_bigger_one_twice_with_th
     kept = Store.create(tmp_path / "kept.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
     once = CountingReads(values)
     kept.add_layer("snow", once)
-    assert set(once.reads.values()) == {1}  # the scan's blocks went straight into level 0 (PLAN D32)
+    assert set(once.reads.values()) == {1}  # the scan's blocks went straight into level 0
     monkeypatch.setattr(store_module, "KEEP_SCAN_BYTES", 1000)  # now the layer is too big to keep
     streamed = Store.create(tmp_path / "streamed.zarr", base=(terrain(), make_grid()), tiles_per_shard=1)
     twice = CountingReads(values)

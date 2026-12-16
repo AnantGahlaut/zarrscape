@@ -17,7 +17,8 @@ const SKIRT_CELLS = 2; // where it meets one at its own level, this many of its 
 const MOVING_PIXEL_RATIO = 1.25; // while the camera moves, draw at most this many pixels per CSS pixel
 const SHARPEN_AFTER_MS = 250; // and draw sharp again this long after it stops
 const UPLOAD_MS_PER_FRAME = 4; // tiles go to the GPU for at most this long per frame (the rest next frame), so
-// many tiles arriving together don't stall a frame
+// many tiles arriving together don't stall a frame; but always at least this many, so slow frames still load
+const UPLOADS_AT_LEAST = 8;
 const DEPTH_SLICE_RATIO = 1000; // a view is drawn in slices of distance, each at most this much farther than near
 // (the depth buffer is then precise in each, from 1 cm up close to a 1,000 km horizon; nothing writes its own depth,
 // so the GPU skips hidden pixels before shading them)
@@ -55,7 +56,8 @@ export class Engine {
     this.failures = new Map(); // tile key -> {count, retryAt, message}
     this.wanted = new Map(); // tile key -> {request, priority}, rebuilt every frame
     this.groundTiles = new Map(); // tile key -> {codes, request} (CPU copies of ground tiles)
-    this.tileHeights = new Map(); // ground tile key -> [lowest, highest] world y of its cells (null: no data)
+    this.tileHeights = new Map(); // ground tile key -> [lowest, highest] height of its cells, metres (null: no data)
+    this.lastMap = 0; // the map last touched (the layer list drapes its choice there)
     this.fetches = new Map(); // tile key -> how many times it was fetched (for the checks)
     this.maps = [];
     this.frame = 0;
@@ -75,22 +77,31 @@ export class Engine {
     // the ground gives the 3D shape; a store without one (a flat map) is drawn flat
     this.ground = description.ground ? this.reader.layer(description.ground) : null;
     this.groundSource = this.ground ? { id: `${this.ground.key}#`, layer: this.ground, band: null } : null;
-    if (this.ground) {
-      const heights = statsRange(this.ground);
-      this.heightReference = heights[0];
-      this.exaggeration = exaggerationFor(this.options.exaggeration, heights, this.extent);
-      this.heightRange = [0, (heights[1] - heights[0]) * this.exaggeration];
-    } else {
-      this.heightReference = 0;
-      this.exaggeration = 1;
-      this.heightRange = [0, 0];
-    }
-    const span = Math.max(this.heightRange[1], this.baseCell);
-    this.selectionHeights = [-span * 0.05, span * 1.05];
+    this.heights = this.ground ? statsRange(this.ground) : [0, 0];
+    this.heightReference = this.heights[0];
+    this.setExaggeration(this.ground ? exaggerationFor(this.options.exaggeration, this.heights, this.extent) : 1);
     this.setLayers(this.options.layers?.length ? this.options.layers : [undefined]);
-    this.camera.frame(this.extent[0], this.extent[1], this.heightRange[1] * 0.3);
+    this.resetView();
     this.camera.maxDistance = Math.max(...this.extent) * 20;
     return description;
+  }
+
+  /** Stretch heights by a factor (1 = true heights; a flat map stays flat). */
+  setExaggeration(factor) {
+    const camera = this.camera;
+    const before = this.exaggeration;
+    this.exaggeration = this.ground ? factor : 1;
+    this.heightRange = [0, (this.heights[1] - this.heights[0]) * this.exaggeration];
+    const span = Math.max(this.heightRange[1], this.baseCell);
+    this.selectionHeights = [-span * 0.05, span * 1.05];
+    if (before) camera.target[1] *= this.exaggeration / before; // the target keeps its place on the ground
+    this.dirty = true;
+  }
+
+  /** Back to the first view: the whole map from the south-west. */
+  resetView() {
+    this.camera.frame(this.extent[0], this.extent[1], this.heightRange[1] * 0.3);
+    this.dirty = true;
   }
 
   /** Choose the layers of the maps (one per map, up to 4): keys, "key:view", or undefined for the default. */
@@ -98,6 +109,22 @@ export class Engine {
     this.maps = choices.slice(0, MAX_MAPS).map((choice) => this.makeMap(choice));
     this.setupPatches();
     this.dirty = true;
+  }
+
+  /** Add a linked map showing a layer (at most MAX_MAPS); it becomes the map last touched. */
+  addMap(choice) {
+    if (this.maps.length >= MAX_MAPS) return false;
+    this.setLayers([...this.maps.map((map) => map.choice), choice]);
+    this.lastMap = this.maps.length - 1;
+    return true;
+  }
+
+  /** Close a linked map (the last one stays). */
+  removeMap(index) {
+    if (this.maps.length < 2) return false;
+    this.setLayers(this.maps.filter((_, number) => number !== index).map((map) => map.choice));
+    this.lastMap = Math.min(this.lastMap, this.maps.length - 1);
+    return true;
   }
 
   /** Choose one map's layer. */
@@ -118,7 +145,7 @@ export class Engine {
     const layer = this.reader.layer(key);
     const colour = colourPlan(layer, viewName, this.ground);
     if (colour.unknownRamp) console.warn(`zarrscape: unknown colour map ${colour.unknownRamp}; using viridis`);
-    return { layer, colour, chosen: [], drawn: [] };
+    return { layer, colour, choice: chosen, chosen: [], drawn: [] };
   }
 
   /** The sources of tiles of a map: the ground (unless the map is flat), then each band its colours use. */
@@ -378,8 +405,8 @@ export class Engine {
       if (code > highest) highest = code;
     }
     if (lowest > highest) return null;
-    const toY = (code) => (code * this.ground.scale_factor + this.ground.add_offset - this.heightReference) * this.exaggeration;
-    return [toY(lowest), toY(highest)];
+    const toMetres = (code) => code * this.ground.scale_factor + this.ground.add_offset;
+    return [toMetres(lowest), toMetres(highest)];
   }
 
   /**
@@ -403,8 +430,8 @@ export class Engine {
           }
           const heights = this.tileHeights.get(key);
           if (heights) {
-            low = Math.min(low, heights[0]);
-            high = Math.max(high, heights[1]);
+            low = Math.min(low, (heights[0] - this.heightReference) * this.exaggeration);
+            high = Math.max(high, (heights[1] - this.heightReference) * this.exaggeration);
           }
         }
       }
@@ -612,6 +639,7 @@ export class Engine {
         .finally(() => {
           if (this.inFlight.get(key)?.controller === controller) this.inFlight.delete(key);
           this.dirty = true;
+          this.load(); // the next wanted tile at once, not at the next frame (frames may be slow)
         });
     }
   }
@@ -681,12 +709,16 @@ export class Engine {
       else this.waiting.delete(key);
     }
     queue.sort((a, b) => a[0] - b[0]);
+    let uploaded = 0;
     for (const [, key, { codes }] of queue) {
-      if (performance.now() - started > UPLOAD_MS_PER_FRAME) {
+      if (uploaded >= UPLOADS_AT_LEAST && performance.now() - started > UPLOAD_MS_PER_FRAME) {
         this.dirty = true; // the rest next frame
         return;
       }
-      if (this.place(key, codes)) this.waiting.delete(key); // else every slot is in use this frame
+      if (this.place(key, codes)) {
+        this.waiting.delete(key);
+        uploaded += 1;
+      } // else every slot is in use this frame
     }
   }
 

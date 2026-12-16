@@ -1,4 +1,4 @@
-# The quality gate: a work package is done only when every job here is green (see CLAUDE.md).
+# The quality gate: a change is ready only when every job here is green.
 name: ci
 
 on:

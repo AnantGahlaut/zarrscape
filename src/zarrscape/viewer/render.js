@@ -59,6 +59,16 @@ float cellHeight(ivec2 cell, out bool known) {
   return float(code) * uGroundCode.x + uGroundCode.y;
 }
 
+// the slot of the one held tile holding every cell from low to high (both corners included), or -1 when they span
+// tiles, reach past the ring, or the tile has no data or isn't held
+int oneTileSlot(ivec2 low, ivec2 high) {
+  if (any(lessThan(low, ivec2(-256))) || any(greaterThanEqual(high, (uGroundTiles + 1) * 256))) return -1;
+  ivec2 tile = (low + 256) / 256;
+  if (any(notEqual(tile, (high + 256) / 256))) return -1;
+  int slot = uGroundSlots[tile.y * 4 + tile.x];
+  return slot >= 0 ? slot : -1;
+}
+
 // whether a ground cell's tile is held (without reading the cell)
 bool groundHeld(ivec2 cell) {
   if (any(lessThan(cell, ivec2(-256))) || any(greaterThanEqual(cell, (uGroundTiles + 1) * 256))) return false;
@@ -116,24 +126,35 @@ float groundHeight(vec2 local, out bool known, out bool complete) {
     return 0.0;
   }
   vec2 position = (local - uGroundCorner) / uGroundCell - 0.5;
-  ivec2 first = nearestFour(position);
+  ivec2 first = ivec2(floor(position));
   float heights[4];
   bool has[4];
-  for (int corner = 0; corner < 4; corner++) {
-    heights[corner] = cellHeight(first + ivec2(corner % 2, corner / 2), has[corner]);
+  int slot = oneTileSlot(first, first + 1);
+  if (slot >= 0) {
+    // the usual case: the four cells lie in one held tile
+    ivec2 start = first - ((first + 256) / 256 - 1) * 256;
+    for (int corner = 0; corner < 4; corner++) {
+      int code = texelFetch(uTiles, ivec3(start + ivec2(corner % 2, corner / 2), slot), 0).r;
+      has[corner] = code > -32767;
+      heights[corner] = float(code) * uGroundCode.x + uGroundCode.y;
+    }
+  } else {
+    first = nearestFour(position);
+    for (int corner = 0; corner < 4; corner++) {
+      heights[corner] = cellHeight(first + ivec2(corner % 2, corner / 2), has[corner]);
+    }
   }
   return between(heights, has, position - vec2(first), known, complete);
 }
 
+
 // the height change per cell at cell "at" of a 4 x 4 block (row by row), along "step" (1 = east, 4 = south): across
 // both neighbours when they have data, else towards the one that has
-float change(float heights[16], bool has[16], int at, int step) {
-  if (!has[at]) return 0.0;
-  bool ahead = has[at + step];
-  bool behind = has[at - step];
-  if (ahead && behind) return (heights[at + step] - heights[at - step]) * 0.5;
-  if (ahead) return heights[at + step] - heights[at];
-  if (behind) return heights[at] - heights[at - step];
+float change(float centre, bool hasCentre, float ahead, bool hasAhead, float behind, bool hasBehind) {
+  if (!hasCentre) return 0.0;
+  if (hasAhead && hasBehind) return (ahead - behind) * 0.5;
+  if (hasAhead) return ahead - centre;
+  if (hasBehind) return centre - behind;
   return 0.0;
 }
 
@@ -147,12 +168,26 @@ float groundAt(vec2 local, out bool known, out vec2 slope) {
     return 0.0;
   }
   vec2 position = (local - uGroundCorner) / uGroundCell - 0.5;
-  ivec2 first = nearestFour(position);
+  ivec2 first = ivec2(floor(position));
   float heights[16];
   bool has[16];
-  for (int row = 0; row < 4; row++) {
-    for (int col = 0; col < 4; col++) {
-      heights[row * 4 + col] = cellHeight(first + ivec2(col - 1, row - 1), has[row * 4 + col]);
+  // usually all 16 cells lie in one held tile: read them straight from it
+  int slot = oneTileSlot(first - 1, first + 2);
+  if (slot >= 0) {
+    ivec2 start = (first - 1) - ((first - 1 + 256) / 256 - 1) * 256;
+    for (int row = 0; row < 4; row++) {
+      for (int col = 0; col < 4; col++) {
+        int code = texelFetch(uTiles, ivec3(start + ivec2(col, row), slot), 0).r;
+        has[row * 4 + col] = code > -32767;
+        heights[row * 4 + col] = float(code) * uGroundCode.x + uGroundCode.y;
+      }
+    }
+  } else {
+    first = nearestFour(position);
+    for (int row = 0; row < 4; row++) {
+      for (int col = 0; col < 4; col++) {
+        heights[row * 4 + col] = cellHeight(first + ivec2(col - 1, row - 1), has[row * 4 + col]);
+      }
     }
   }
   float nearest[4];
@@ -162,7 +197,9 @@ float groundAt(vec2 local, out bool known, out vec2 slope) {
     int at = (1 + corner / 2) * 4 + 1 + corner % 2;
     nearest[corner] = heights[at];
     nearestHas[corner] = has[at];
-    changes[corner] = vec2(change(heights, has, at, 1), change(heights, has, at, 4));
+    changes[corner] = vec2(
+      change(heights[at], has[at], heights[at + 1], has[at + 1], heights[at - 1], has[at - 1]),
+      change(heights[at], has[at], heights[at + 4], has[at + 4], heights[at - 4], has[at - 4]));
   }
   vec2 share = position - vec2(first);
   bool complete;

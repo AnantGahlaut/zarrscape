@@ -138,7 +138,7 @@ def test_a_20_gb_raster_builds_in_under_2_gb_of_memory(tmp_path):
     # 18 x 18 copies of a 4096 x 4096 tile: 73,728 x 73,728 cells, 20.3 GB as float32
     vrt_path, tile = make_mosaic(tmp_path, tiles_across=18, tile_size=4096)
     measured = build_and_measure(tmp_path, vrt_path, workers=2)
-    # the slow run's report, for PROGRESS.md (shown with pytest -s)
+    # the slow run's report (shown with pytest -s)
     minutes = measured["seconds"] / 60
     gigabytes = measured["peak_bytes"] / 1e9
     print(f"20.3 GB raster: {minutes:.1f} min, peak memory {gigabytes:.2f} GB")  # noqa: T201

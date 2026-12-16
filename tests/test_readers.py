@@ -78,7 +78,7 @@ def test_a_dem_in_degrees_becomes_local_utm_with_nice_snapped_cells(tmp_path, de
     store = Store.create(tmp_path / "s.zarr", dem_in_degrees, tiles_per_shard=1)
     grid = store.grid
     assert grid.crs.to_epsg() == UTM_11N
-    assert grid.cell == (25.0, 25.0)  # GDAL suggests 26.87 m; rounded down to a nice number (PLAN D19)
+    assert grid.cell == (25.0, 25.0)  # GDAL suggests 26.87 m; rounded down to a nice number
     _, _, left, _, _, top = grid.transform
     assert left % 25 == 0 and top % 25 == 0  # corners snapped to whole cells
     recipe = store.layers[0]["recipe"]
@@ -540,7 +540,7 @@ def test_a_small_layer_on_a_big_base_reads_only_near_its_area(tmp_path):
     small = Grid(UTM_11N, (10.0, 0, 607000.0, 0, -10.0, 4993000.0), (10, 10))
     store.add_layer("small", (Counting(), small))
     # 16 pieces of 256 x 256 on level 0: only the one holding the small area reads the source, once (the scan's
-    # block is kept for level 0, PLAN D32)
+    # block is kept for level 0)
     assert len(reads) == 1
     values = store.read("small")
     assert np.nansum(values) == 100.0
@@ -844,7 +844,7 @@ def test_an_explicit_level_build_resumes_where_it_stopped(tmp_path, monkeypatch)
     assert store.validate() == []
 
 
-# ---------------------------------------------------------------------- fixes from the WP4 review
+# ---------------------------------------------------------------------- fixes found in review
 def test_going_much_coarser_reads_the_source_in_small_parts(monkeypatch):
     fine = Grid(UTM_11N, (1.0, 0, 600000.0, 0, -1.0, 5000000.0), (2000, 2000))
     values = np.random.default_rng(5).normal(size=(2000, 2000))

@@ -1,4 +1,4 @@
-"""Band layers (PLAN D29): several bands in one layer, each with its own int16 step, shown through views."""
+"""Band layers: several bands in one layer, each with its own int16 step, shown through views."""
 
 import numpy as np
 import pytest

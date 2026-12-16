@@ -2,7 +2,7 @@
 
 A store holds a *base* map (usually terrain) and any number of layers on top of it, each as a pyramid of
 resolutions. The viewer streams only the tiles the camera needs, in an app window or on any static web host.
-The public names (``Grid``, ``Store``, ``view``, ``publish``) are added as their parts are built; see PLAN.md.
+The public names (``Grid``, ``Store``, ``view``, ``publish``) are added as their parts are built.
 """
 
 __version__ = "0.1.0.dev0"

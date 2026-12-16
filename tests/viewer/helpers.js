@@ -38,10 +38,13 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
   // on a CI machine running Linux, Chrome's sandbox can't start (newer Ubuntu blocks it); a throwaway machine
   // doesn't need it
   const sandbox = process.env.CI && process.platform === "linux" ? ["--no-sandbox"] : [];
+  // CHROME_ARGS adds flags, e.g. "--use-angle=swiftshader" to draw in software here as CI machines do
+  const extra = process.env.CHROME_ARGS ? process.env.CHROME_ARGS.split(" ").filter(Boolean) : [];
   const process_ = spawn(
     chrome,
     [
       ...sandbox,
+      ...extra,
       "--headless=new",
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,
@@ -72,7 +75,14 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
 ${chromeSaid}`);
   const stop = () => {
     process_.kill();
-    setTimeout(() => rmSync(profile, { recursive: true, force: true, maxRetries: 5 }), 500);
+    // the throwaway profile; Chrome may still hold a file in it for a moment (Windows), and that is no failure
+    setTimeout(() => {
+      try {
+        rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+      } catch {
+        // left for the system's temporary-file cleanup
+      }
+    }, 500);
   };
   return { port, stop };
 }

@@ -1,10 +1,10 @@
 """Examples: a synthetic site to try zarrscape with nothing to download, and a giant test scene made on request.
 
 - :func:`synthetic` builds a 4 km x 4 km site at 2 m: terrain, snow depth on three dates, a "model" of it and the
-  model's error, and land cover (PLAN D26).
+  model's error, and land cover.
 - :func:`giant_scene_server` serves a 1,000 km x 1,000 km scene at 1 cm (20 pyramid levels) in the exact store
   format, making every tile when it is asked for: a test tool for the viewer's tile engine.
-- :func:`banner_summit` builds Banner Summit, Idaho, from public LiDAR and satellite data (PLAN D27).
+- :func:`banner_summit` builds Banner Summit, Idaho, from public LiDAR and satellite data.
 """
 
 import functools
@@ -70,7 +70,7 @@ def synthetic(path: str | Path, *, overwrite: bool = False, workers: int | None 
     through the season), ``model`` (a smoother, slightly biased model of the March snow), ``model_error`` (model -
     observed), ``landcover`` (5 classes) and ``image`` (a made-up 4-band satellite image of March at 10 m: red,
     green, blue and near-infrared, with the views "true colour" and "vegetation index"). The terrain and the March
-    snow keep full-precision copies (PLAN D26).
+    snow keep full-precision copies.
 
     Parameters
     ----------
@@ -532,7 +532,7 @@ class GiantScene:
                         "path": f"{key}/{number}",
                         "cell": cell,
                         "shape": list(shape),
-                        "tiles_per_shard": GIANT_TILES_PER_SHARD,  # every level lists its own (PLAN D30)
+                        "tiles_per_shard": GIANT_TILES_PER_SHARD,  # every level lists its own
                     }
                 )
             layers.append(
@@ -627,8 +627,8 @@ def _parse_shard(path: str, giant: GiantScene) -> tuple[str, int, int, int] | No
 
 
 # ---------------------------------------------------------------------- Banner Summit, Idaho
-# a small bundle of public data, attached to a GitHub Release (PLAN D27); its README lists the sources and citations
-# zarrscape's own release (QUESTIONS Q7); the bundle is attached there when the repository goes public (WP12)
+# a small bundle of public data, attached to a GitHub Release; its README lists the sources and citations
+# zarrscape's own release
 BANNER_RELEASE = "https://github.com/AnantGahlaut/zarrscape/releases/download/banner-summit-data-v1/"
 BANNER_FILES = {
     "banner_summit_dem_3m_dm.tif": "49fce9a2df70a55a5f13feeec277125f7d65ba8c6b6d30e4b46556166dfd4862",
@@ -668,7 +668,7 @@ def banner_summit(
     overwrite: bool = False,
     workers: int | None = None,
 ) -> Store:
-    """Build Banner Summit, Idaho: LiDAR terrain and snow depth with satellite images (PLAN D27, D29).
+    """Build Banner Summit, Idaho: LiDAR terrain and snow depth with satellite images.
 
     Layers:
 

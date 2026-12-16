@@ -1,4 +1,4 @@
-// The viewer engine's headless check (TASKS.md WP7): in Chrome, zoom from the whole 1,000 km giant scene down to
+// The viewer engine's headless check: in Chrome, zoom from the whole 1,000 km giant scene down to
 // its 1 cm cells along a scripted camera path, and the same on the synthetic site. Passes when the finest level is
 // drawn at the end, the picture is covered, no frame takes over 100 ms after the first second (asserted on a real
 // GPU; reported only under software rendering, as on CI machines), no tile is fetched over and over, there are no

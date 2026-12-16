@@ -1,4 +1,4 @@
-"""Show a store: in an app window, a browser tab, or a Jupyter notebook (PLAN D5, D9).
+"""Show a store: in an app window, a browser tab, or a Jupyter notebook.
 
 ``zs.view("site.zarr")`` starts a local server (:func:`zarrscape.serve`) and opens the viewer:
 
@@ -81,6 +81,7 @@ def view(
     light: float | None = None,
     exaggeration: float | None = None,
     resolution: float | None = None,
+    detail: float | None = None,
     tiles: int | None = None,
     menu: bool | None = None,
     legend: bool = True,
@@ -94,7 +95,7 @@ def view(
 ) -> Any:
     """Show a store in the viewer.
 
-    What is shown is chosen here, in code (PLAN D34); the options travel in the viewer page's address.
+    What is shown is chosen here, in code; the options travel in the viewer page's address.
 
     Parameters
     ----------
@@ -120,11 +121,18 @@ def view(
     resolution : float, optional
         A forced cell size in metres. The nearest tiles get it first, as many as the viewer holds (``tiles``); the
         rest are coarser. A warning says how many tiles the whole store needs at that size when it's more.
+    detail : float, optional
+        How fine the drawn cells are next to the screen's pixels: 1 (the default) draws about one data cell per pixel,
+        using the store's coarser levels when zoomed out (a screen can't show more); 2 draws them twice as fine
+        (sharper, more tiles); 0.5 half as fine (lighter on a slow computer). Zoomed in, every value is exact either
+        way; ``resolution`` forces one cell size instead.
     tiles : int, optional
         How many tiles the viewer holds on the GPU, 64 to 2048 (default 512, 64 MiB; each tile takes 128 KiB). More
         lets a forced ``resolution`` reach further; the viewer uses at most what the GPU allows.
     menu : bool, optional
-        Show the small layer list; default: only when the store has 2 or more layers besides the terrain.
+        Show each map's layer name at its top-right (default: shown); a click opens a drop-down to show another layer
+        there, add one as a linked map (up to 4) or close the map. False hides them (each map's text then names its
+        layer).
     legend, info, scale, north : bool, default True
         Show each map's colour bar, each map's text (layer, date, cell size), the scale bar, the north arrow.
     window : {"app", "tab"}, default "app"
@@ -170,6 +178,7 @@ def view(
         light=light,
         exaggeration=exaggeration,
         resolution=resolution,
+        detail=detail,
         tiles=tiles,
         menu=menu,
         legend=legend,
@@ -212,6 +221,7 @@ def view_options(
     light: float | None = None,
     exaggeration: float | None = None,
     resolution: float | None = None,
+    detail: float | None = None,
     tiles: int | None = None,
     menu: bool | None = None,
     legend: bool = True,
@@ -261,7 +271,7 @@ def view_options(
         if not 0 <= light <= 1:
             raise ValueError(f"light is the sun's strength, 0 to 1; got {light:g}")
         options["light"] = f"{light:g}"
-    for name, value in (("exaggeration", exaggeration), ("resolution", resolution)):
+    for name, value in (("exaggeration", exaggeration), ("resolution", resolution), ("detail", detail)):
         if value is not None:
             if not value > 0:
                 raise ValueError(f"{name} must be a positive number; got {value!r}")

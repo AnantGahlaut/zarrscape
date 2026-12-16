@@ -1,4 +1,4 @@
-"""A small web server on this computer: a store and the viewer, answered as cloud storage answers (PLAN D9).
+"""A small web server on this computer: a store and the viewer, answered as cloud storage answers.
 
 It sends byte ranges (``206`` with ``Content-Range``) and stays quiet, so the viewer reads a local store exactly as
 it reads one on S3 or GitHub Pages. It listens only on 127.0.0.1, answers only requests addressed to 127.0.0.1 or

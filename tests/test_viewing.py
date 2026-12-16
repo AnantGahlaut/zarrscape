@@ -1,4 +1,4 @@
-"""zs.view (WP6): an app window with its own profile, a tab, or a notebook frame; it ends when its pages close."""
+"""zs.view: an app window with its own profile, a tab, or a notebook frame; it ends when its pages close."""
 
 import http.client
 import os
@@ -355,8 +355,8 @@ def test_what_to_show_is_chosen_in_code_and_checked_against_the_store(store, tab
     assert shown(layer="snow@2021-01-01")["layer"] == ["snow@2021-01-01"]
     assert shown(layer="image:true colour")["layer"] == ["image:true colour"]
     assert shown(layer="image:green")["layer"] == ["image:green"]  # a single band
-    chosen = shown(shading="strong", exaggeration=2.5)
-    assert chosen["shading"] == ["strong"] and chosen["exaggeration"] == ["2.5"]
+    chosen = shown(shading="strong", exaggeration=2.5, detail=2)
+    assert chosen["shading"] == ["strong"] and chosen["exaggeration"] == ["2.5"] and chosen["detail"] == ["2"]
     chosen = shown(sun=(225, 30), light=0.8)
     assert chosen["shading"] == ["sun"] and chosen["sun"] == ["225,30"] and chosen["light"] == ["0.8"]
     assert "layer" not in shown()  # nothing chosen: the viewer's defaults
@@ -368,6 +368,7 @@ def test_what_to_show_is_chosen_in_code_and_checked_against_the_store(store, tab
         ({"light": 2}, "light is the sun's strength, 0 to 1"),
         ({"sun": (90, 120)}, "the sun's height is 0 to 90 degrees"),
         ({"exaggeration": 0}, "exaggeration must be a positive number"),
+        ({"detail": -1}, "detail must be a positive number"),
     ):
         with pytest.raises(ValueError, match=message):
             view(store.path, window="tab", block=False, **options)

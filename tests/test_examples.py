@@ -39,7 +39,7 @@ def test_the_synthetic_site_builds_quickly_small_and_valid(site):
     kinds = {layer["key"]: layer["kind"] for layer in store.layers}
     assert kinds["model_error"] == "difference" and kinds["landcover"] == "categorical"
     precise = {layer["key"] for layer in store.layers if layer["precise"] is not None}
-    assert precise == {"base", "snow@2021-03-15"}  # PLAN D26
+    assert precise == {"base", "snow@2021-03-15"}
 
 
 def test_snow_is_deeper_higher_up_on_north_slopes_and_grows_through_the_season(site):

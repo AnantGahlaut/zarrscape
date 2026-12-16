@@ -4,7 +4,7 @@ A *raster* is one band of values in its own geometry: a file or URL that GDAL op
 VRT, ...), a Zarr array or an xarray DataArray with a CRS, or an array with its :class:`~zarrscape.grid.Grid`.
 :func:`open_raster` opens it without reading its values. :class:`MappedRaster` shows it on a target grid: slicing it
 reads only the source cells that block needs and, unless the grids already line up, reprojects them with GDAL
-(through rasterio) using the chosen resampling method (PLAN sections 1b-1c, D17-D23).
+(through rasterio) using the chosen resampling method.
 
 Blocks are computed independently, so the store's workers can build any block in any order. Every block of a
 layer uses the same resampling scale (GDAL's ``XSCALE`` / ``YSCALE``), so a layer built block by block matches one
@@ -147,7 +147,7 @@ def open_file(source: str | Path, *, band: int = 1) -> Raster:
 
 
 def open_bands(source: Any, *, bands: Any = "all") -> list[Raster]:
-    """Open the bands of a band layer, each as its own :class:`Raster` (PLAN D29).
+    """Open the bands of a band layer, each as its own :class:`Raster`.
 
     Parameters
     ----------
@@ -579,7 +579,7 @@ def unit_metres(text: str) -> float | None:
 
 
 def height_factor(raster: Raster, vertical_units: str) -> tuple[float, str]:
-    """Find how to turn a terrain raster's heights into metres (PLAN D21, D25); also a note for the recipe.
+    """Find how to turn a terrain raster's heights into metres; also a note for the recipe.
 
     The order: the user's ``vertical_units``; else the band's unit tag; else the vertical CRS; else metres, unless
     the map is in feet.
@@ -798,7 +798,7 @@ def _are_lat_lon(dimensions: tuple[str, str]) -> bool:
 
 # ---------------------------------------------------------------------- choosing grids
 def nice_cell(size: float) -> float:
-    """Round a cell size down to a nice number: 1, 2, 2.5 or 5 times a power of ten (PLAN D19).
+    """Round a cell size down to a nice number: 1, 2, 2.5 or 5 times a power of ten.
 
     Examples
     --------
@@ -830,7 +830,7 @@ def parse_factor(text: str) -> Fraction | None:
 
 
 def choose_crs(raster: Raster, crs: Any) -> tuple[CRS, str]:
-    """Choose the base's CRS (PLAN D18, D20): "auto" = the raster's own if in metres, else the local UTM zone.
+    """Choose the base's CRS: "auto" = the raster's own if in metres, else the local UTM zone.
 
     Raises
     ------
@@ -847,8 +847,7 @@ def choose_crs(raster: Raster, crs: Any) -> tuple[CRS, str]:
     chosen = raster.crs if crs == "native" else CRS.from_user_input(crs)
     if chosen.is_geographic or float(chosen.axis_info[0].unit_conversion_factor) != 1.0:
         raise ValueError(
-            f"the base must be projected in metres (PLAN D18); {_crs_label(chosen)} isn't. Use crs='auto' or a "
-            "metre-based CRS."
+            f"the base must be projected in metres; {_crs_label(chosen)} isn't. Use crs='auto' or a metre-based CRS."
         )
     return chosen, f"{crs} -> {_crs_label(chosen)}"
 
@@ -905,7 +904,7 @@ def base_grid(
     bounds: tuple[float, float, float, float] | None = None,
     bounds_crs: Any = "store",
 ) -> tuple[Grid, dict[str, Any]]:
-    """Choose the base's grid for a raster (PLAN 1b, D18, D19, D23); also notes for the recipe.
+    """Choose the base's grid for a raster; also notes for the recipe.
 
     A raster already in the chosen CRS, north-up with square cells, keeps its own top-left corner (so its own
     cells line up exactly); any other grid has its corners snapped to whole cells of the chosen size.

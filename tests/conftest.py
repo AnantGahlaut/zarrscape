@@ -70,7 +70,7 @@ def file_server(tmp_path):
 
 @pytest.fixture
 def read_twice(monkeypatch):
-    """Build as for a layer too big to keep its scanned blocks: level 0 reads the source again (PLAN D32).
+    """Build as for a layer too big to keep its scanned blocks: level 0 reads the source again.
 
     Tests that make a source read fail part-way through writing need it: a kept layer isn't read again.
     """

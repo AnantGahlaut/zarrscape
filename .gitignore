@@ -12,3 +12,10 @@ htmlcov/
 .ruff_cache/
 .pytest_cache/
 CLAUDE.local.md
+# working notes, kept on the maintainer's machine only
+CLAUDE.md
+PLAN.md
+PROGRESS.md
+TASKS.md
+QUESTIONS.md
+demo.ipynb
