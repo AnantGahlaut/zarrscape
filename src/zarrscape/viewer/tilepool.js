@@ -1,6 +1,6 @@
 // The tiles behind the picture: which are on the GPU (a fixed pool of texture slots; the tile unused longest makes
 // room), which are loading (a few at a time, the most wanted first, cancelled once nobody wants them), which hold no
-// data, and which failed (asked for again later, waiting longer each time).
+// data, and which failed or hung (asked for again later, waiting longer each time).
 //
 // Each frame the engine says which tiles it wants, with a priority (lower first). Loading carries on between frames
 // (each tile that arrives starts the next), and arrivals go to the GPU at the start of the next frame, for a few
@@ -10,6 +10,7 @@ const REQUESTS_AT_ONCE = 8;
 const FORGET_AFTER_FRAMES = 30; // a loading tile not wanted for this many frames is cancelled
 const UPLOAD_MS_PER_FRAME = 4; // tiles go to the GPU for at most this long per frame...
 const UPLOADS_AT_LEAST = 8; // ...but at least this many, so slow frames (software rendering) still load
+const REQUEST_TIMEOUT_MS = 20000; // a tile request that takes longer is given up and counts as failed
 const RETRY_FIRST_MS = 500; // a failed tile is asked for again after this, doubling each time
 const RETRY_MOST_MS = 30000;
 const REPORT_AFTER_FAILURES = 3; // a tile failing this often is reported (and still retried)
@@ -25,9 +26,11 @@ export class TilePool {
    *   holds data, as it arrives
    * @param {(key: string) => void} [spec.onDrop] called when an arrived tile leaves: the GPU, or the queue to it
    * @param {() => void} [spec.onChange] called when something changed that a new frame should show
+   * @param {number} [spec.requestTimeoutMs] how long a tile request may take before it is given up
    */
-  constructor({ reader, renderer, onArrival = () => {}, onDrop = () => {}, onChange = () => {} }) {
+  constructor({ reader, renderer, onArrival = () => {}, onDrop = () => {}, onChange = () => {}, requestTimeoutMs = REQUEST_TIMEOUT_MS }) {
     this.reader = reader;
+    this.requestTimeoutMs = requestTimeoutMs;
     this.renderer = renderer;
     this.onArrival = onArrival;
     this.onDrop = onDrop;
@@ -35,7 +38,7 @@ export class TilePool {
     this.onGpu = new Map(); // key -> {slot, used (the frame it was last drawn in)}
     this.freeSlots = Array.from({ length: renderer.slots }, (_, slot) => renderer.slots - 1 - slot);
     this.empty = new Set(); // tiles that hold no data (a missing shard, an empty index entry)
-    this.loading = new Map(); // key -> {controller, wanted (the frame it was last wanted in)}
+    this.loading = new Map(); // key -> {controller, wanted (the frame it was last wanted in), started (ms)}
     this.arrivals = new Map(); // key -> codes: arrived, waiting for their turn to go to the GPU
     this.failures = new Map(); // key -> {count, retryAt, message}
     this.fetches = new Map(); // key -> how many times it was fetched
@@ -76,10 +79,12 @@ export class TilePool {
     return this.empty.has(key) ? -1 : null;
   }
 
-  /** The wanted tiles that can't be drawn yet: how many, and how many of them keep failing. */
+  /** The wanted tiles that can't be drawn yet: how many, how many keep failing, the longest one has been loading. */
   pending() {
     const keys = [...this.wanted.keys()].filter((key) => !this.ready(key));
-    return { count: keys.length, failing: keys.filter((key) => this.failures.has(key)).length };
+    const now = performance.now();
+    const loadingFor = Math.max(0, ...[...this.loading.values()].map((loading) => now - loading.started));
+    return { count: keys.length, failing: keys.filter((key) => this.failures.has(key)).length, longestLoadingMs: Math.round(loadingFor) };
   }
 
   /** Whether any tile is still loading. */
@@ -110,7 +115,9 @@ export class TilePool {
 
   fetch(key, request) {
     const controller = new AbortController();
-    this.loading.set(key, { controller, wanted: this.frame });
+    // a request that hangs (a stalled connection, a busy server) is given up, and tried again like any failure
+    const timer = setTimeout(() => controller.abort(new DOMException("the tile took too long", "TimeoutError")), this.requestTimeoutMs);
+    this.loading.set(key, { controller, wanted: this.frame, started: performance.now() });
     const fetched = (this.fetches.get(key) || 0) + 1;
     remember(this.fetches, key, fetched);
     this.mostFetches = Math.max(this.mostFetches, fetched);
@@ -121,9 +128,10 @@ export class TilePool {
         this.received(key, request, codes);
       })
       .catch((error) => {
-        if (error.name !== "AbortError") this.failed(key, error);
+        if (error.name !== "AbortError") this.failed(key, error); // cancelled because unwanted: no failure
       })
       .finally(() => {
+        clearTimeout(timer);
         if (this.loading.get(key)?.controller === controller) this.loading.delete(key);
         this.onChange();
         this.load(); // the next wanted tile at once, not at the next frame (frames may be slow)

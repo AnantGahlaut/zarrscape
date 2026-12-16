@@ -175,14 +175,15 @@ export class StoreReader {
   }
 }
 
-/** A value, or a promise of one, given up on (with an AbortError) if the signal says so first. */
+/** A value, or a promise of one, given up on (with the signal's reason, an AbortError by default) if it aborts first. */
 function whileWanted(value, signal) {
   if (!signal) return value;
-  if (signal.aborted) return Promise.reject(new DOMException("the tile is no longer wanted", "AbortError"));
+  const reason = () => signal.reason ?? new DOMException("the tile is no longer wanted", "AbortError");
+  if (signal.aborted) return Promise.reject(reason());
   return Promise.race([
     Promise.resolve(value),
     new Promise((_, reject) => {
-      signal.addEventListener("abort", () => reject(new DOMException("the tile is no longer wanted", "AbortError")), { once: true });
+      signal.addEventListener("abort", () => reject(reason()), { once: true });
     }),
   ]);
 }

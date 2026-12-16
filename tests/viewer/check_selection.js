@@ -296,6 +296,20 @@ function tilesWanted(engine, chosen) {
   expect(slotsHeld() + pool.freeSlots.length === 4, "after making room, every slot is accounted for");
 }
 
+// a tile request that hangs is given up after the timeout and counts as a failure (tried again later)
+{
+  const hanging = {
+    // a server that never answers: the request ends only when it is aborted, with the abort's reason
+    tile: (level, row, col, band, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+  };
+  const pool = new TilePool({ reader: hanging, renderer: { slots: 4, upload() {} }, requestTimeoutMs: 50 });
+  pool.update(new Map([["hung", { request: { level: {}, row: 0, col: 0, source: { band: null } }, priority: 0 }]]), 1);
+  const startedLoading = pool.loading.has("hung");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(startedLoading && !pool.loading.has("hung") && pool.failures.get("hung")?.count === 1,
+    `a hung request: loading ${pool.loading.has("hung")}, failures ${JSON.stringify(pool.failures.get("hung"))}`);
+}
+
 // stored values are printed as Python (and numpy, for float32) prints them
 {
   const vectors = [
