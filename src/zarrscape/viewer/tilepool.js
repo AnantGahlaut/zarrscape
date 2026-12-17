@@ -41,8 +41,10 @@ export class TilePool {
     this.loading = new Map(); // key -> {controller, wanted (the frame it was last wanted in), started (ms)}
     this.arrivals = new Map(); // key -> codes: arrived, waiting for their turn to go to the GPU
     this.failures = new Map(); // key -> {count, retryAt, message}
-    this.fetches = new Map(); // key -> how many times it was fetched
-    this.mostFetches = 0; // the most times one tile was fetched (a tile fetched over and over is a bug)
+    this.fetches = new Map(); // key -> how many times it was fetched, not counting tries again after a failure
+    // the most times one tile was fetched, tries again after a failure not counted (those back off by design): a
+    // tile fetched over and over is a bug
+    this.mostFetches = 0;
     this.errors = []; // messages of tiles that keep failing
     this.wanted = new Map(); // key -> {request, priority}: this frame's
     this.frame = 0;
@@ -130,7 +132,8 @@ export class TilePool {
     // a request that hangs (a stalled connection, a busy server) is given up, and tried again like any failure
     const timer = setTimeout(() => controller.abort(new DOMException("the tile took too long", "TimeoutError")), this.requestTimeoutMs);
     this.loading.set(key, { controller, wanted: this.frame, started: performance.now() });
-    const fetched = (this.fetches.get(key) || 0) + 1;
+    const retry = this.failures.has(key);
+    const fetched = (this.fetches.get(key) || 0) + (retry ? 0 : 1);
     remember(this.fetches, key, fetched);
     this.mostFetches = Math.max(this.mostFetches, fetched);
     this.reader

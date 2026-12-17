@@ -315,6 +315,24 @@ function tilesWanted(engine, chosen) {
   expect(pool.retries.size === 0 && pool.loading.size === 0, "closing the pool left tries or loads running");
 }
 
+// a tile tried again after failures counts as fetched once: only fresh fetches count towards "fetched over and over"
+{
+  let tries = 0;
+  const flaky = {
+    tile: async () => {
+      tries += 1;
+      if (tries <= 2) throw new Error("the server is busy");
+      return new Int16Array(256 * 256);
+    },
+  };
+  const pool = new TilePool({ reader: flaky, renderer: { slots: 4, upload() {} } });
+  pool.update(new Map([["flaky", { request: { level: {}, row: 0, col: 0, source: { band: null } }, priority: 0 }]]), 1);
+  for (let waited = 0; tries < 3 && waited < 5000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(tries === 3 && pool.mostFetches === 1, `a tile tried ${tries} times (2 failures) counts as ${pool.mostFetches} fetches, not 1`);
+  pool.close();
+}
+
 // stored values are printed as Python (and numpy, for float32) prints them
 {
   const vectors = [
