@@ -35,14 +35,16 @@ const CAMERA_PATH = `async (spec) => {
     gaps.push(now - last);
     last = now;
   }
-  // as finer ground arrives, the path settles on it (a few rounds); being ready at the end is what counts
-  let finalReady = await waitReady(engine, spec.closeWaitMs);
+  // as finer ground arrives, the path settles on it (a few rounds); being ready at the end is what counts. Drawing in
+  // software (CI machines) holds the page up for a second or more a frame, so tiles take longer to come in there
+  const slower = softwareRendering(engine) ? 3 : 1;
+  let finalReady = await waitReady(engine, spec.closeWaitMs * slower);
   for (let round = 0; round < 4; round++) {
     const ground = engine.groundY(target[0], target[1]);
     if (ground === null || Math.abs(ground - camera.target[1]) <= spec.finalDistance * 0.01) break;
     camera.target[1] = ground;
     engine.moved();
-    finalReady = await waitReady(engine, 60000);
+    finalReady = await waitReady(engine, 60000 * slower);
   }
   // what was still pending, if it never finished
   const pending = {
@@ -93,10 +95,11 @@ const PRECISION_PROBE = `async () => {
   camera.yaw = 0;
   camera.pitch = 1.5;
   camera.distance = 0.6;
-  await waitReady(engine, 30000);
+  const slower = softwareRendering(engine) ? 3 : 1; // see the camera path
+  await waitReady(engine, 30000 * slower);
   camera.target[1] = engine.groundY(line, south) ?? camera.target[1];
   engine.moved();
-  const ready = await waitReady(engine, 120000);
+  const ready = await waitReady(engine, 120000 * slower);
   const first = await picture(engine);
   const second = await picture(engine);
   let changed = 0;
