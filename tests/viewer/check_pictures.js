@@ -198,8 +198,12 @@ const COLOURS = `async (layer, distances) => {
   const engine = await waitEngine();
   await waitReady(engine, 30000);
   const classColours = { 10: [255, 0, 0], 11: [0, 255, 0], 12: [0, 0, 255], 13: [255, 255, 255] };
-  // beyond the layer's 1,200 m, a coarser level's last cell may still reach (to 1,215 m at 27 m): not tested there
-  const unsure = (east, south) => (east >= 1200 && east < 1227) || (south >= 1200 && south < 1227);
+  // beyond the layer's 1,200 m, a coarser level's last cell may still reach (to 1,215 m at 27 m), and within the
+  // margin (3 pixels) inside it a pixel may show the other side: not tested there
+  const unsure = (east, south, margin) => {
+    const near = (place) => place >= 1200 - margin && place < 1227;
+    return near(east) || near(south);
+  };
   const expected = (east, south) => {
     if (east >= 1200 || south >= 1200) return NO_COLOUR;
     const across = Math.floor(east / 81) % 2;
@@ -219,13 +223,15 @@ const COLOURS = `async (layer, distances) => {
     let tested = 0;
     let wrong = 0;
     const examples = [];
-    // places across each 81 m stripe, all at least the margin (3 pixels) from its edges
-    const offsets = [margin, 13.5, 27, 40.5, 54, 67.5, 81 - margin].filter((offset) => offset >= margin && offset <= 81 - margin);
+    // places across each 81 m stripe, all at least the margin (3 pixels) from its edges; in a small picture, where a
+    // stripe is under 6 pixels wide, its middle alone (the farthest place from both edges)
+    const spread = [margin, 13.5, 27, 40.5, 54, 67.5, 81 - margin].filter((offset) => offset >= margin && offset <= 81 - margin);
+    const offsets = spread.length ? spread : [40.5];
     for (let k = 0; k < 18; k++) for (const along of offsets) {
       for (let j = 0; j < 18; j++) for (const down of offsets) {
         const east = 81 * k + along;
         const south = 81 * j + down;
-        if (unsure(east, south)) continue;
+        if (unsure(east, south, margin)) continue;
         const y = engine.groundY(east, south);
         if (y === null) continue;
         const point = engine.screenPoint([east, y, south]);
@@ -239,7 +245,7 @@ const COLOURS = `async (layer, distances) => {
         }
       }
     }
-    results.push({ distance, ready, cell: engine.stats.cell, tested, wrong, examples });
+    results.push({ distance, ready, cell: engine.stats.cell, size: [Math.round(box.width), Math.round(box.height)], tested, wrong, examples });
   }
   return results;
 }`;
@@ -401,7 +407,7 @@ async function main() {
     if (want("colours")) for (const layer of ["stripes", "img", "img:nd", "classes"]) {
       ({ result, errors } = await inPage(chrome, `${plane}&layer=${encodeURIComponent(layer)}&shading=flat`, COLOURS, [layer, [250, 1600, 6000]]));
       for (const each of result) {
-        console.log(`colours of ${layer} at ${each.distance} m (${each.cell} m patches): ${each.wrong} of ${each.tested} points wrong`);
+        console.log(`colours of ${layer} at ${each.distance} m (${each.cell} m patches, ${each.size.join(" x ")} px): ${each.wrong} of ${each.tested} points wrong`);
         if (!each.ready) fail(`colours of ${layer} at ${each.distance} m: never finished loading`);
         if (each.tested < 100) fail(`colours of ${layer} at ${each.distance} m: only ${each.tested} points could be tested`);
         if (each.wrong) fail(`colours of ${layer} at ${each.distance} m: ${each.wrong} wrong, e.g. ${JSON.stringify(each.examples)}`);
