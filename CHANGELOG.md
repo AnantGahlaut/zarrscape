@@ -16,7 +16,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   where they stopped. `rebuild_layer` and `rebuild` remake layers from their saved recipes; `read`, `validate`,
   `describe`, `set_ground` and `remove_layer`.
 - **The store format** (version 0.1): Zarr v3 with sharding, readable by zarr-python and xarray (values decoded,
-  no data as NaN), plus `zarrscape.json` for the viewer. See [docs/format.md](docs/format.md).
+  no data as NaN), plus `zarrscape.json` for the viewer. See
+  [docs/format.md](https://github.com/AnantGahlaut/zarrscape/blob/main/docs/format.md).
 - **The viewer**, in WebGL 2: the terrain in 3D with any layer draped on it, streamed tile by tile at the detail the
   view needs, from a site's whole extent down to 1 cm cells. Up to four linked maps on one camera; a layer menu per
   map; colour bars, the resolution shown, a scale bar and a north arrow; tapping a cell gives its exact value,

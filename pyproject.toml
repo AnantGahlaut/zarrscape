@@ -23,6 +23,13 @@ classifiers = [
 ]
 dependencies = ["numpy>=2", "zarr>=3.4", "rasterio>=1.4", "pyproj>=3.6"]
 
+[project.urls]
+Homepage = "https://github.com/AnantGahlaut/zarrscape"
+Documentation = "https://github.com/AnantGahlaut/zarrscape#readme"
+"Store format" = "https://github.com/AnantGahlaut/zarrscape/blob/main/docs/format.md"
+Changelog = "https://github.com/AnantGahlaut/zarrscape/blob/main/CHANGELOG.md"
+Issues = "https://github.com/AnantGahlaut/zarrscape/issues"
+
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "ruff==0.17.7", "mypy>=1.10", "build>=1.2", "pre-commit>=3.7", "xarray>=2024.1", "packaging>=24"]
 
@@ -36,7 +43,7 @@ path = "src/zarrscape/__init__.py"
 packages = ["src/zarrscape"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/zarrscape", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["src/zarrscape", "tests", "docs", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["src", "tests"]

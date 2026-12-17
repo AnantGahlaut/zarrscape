@@ -80,8 +80,9 @@ viewer shows first is set in code: `zs.view(store, layer="snow_depth", shading="
 ## The store
 
 A store is a folder in standard Zarr v3 with sharding: zarr-python and xarray open it directly, and
-[docs/format.md](docs/format.md) describes it fully, down to reading a tile by hand.
+[docs/format.md](https://github.com/AnantGahlaut/zarrscape/blob/main/docs/format.md) describes it fully, down to
+reading a tile by hand.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/AnantGahlaut/zarrscape/blob/main/LICENSE).
