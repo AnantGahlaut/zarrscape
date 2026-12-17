@@ -2,10 +2,12 @@
 
 Starts the giant test scene and a small store (terrain, a layer with explicit levels, a band layer), and the viewer
 for each; with ``--synthetic`` also the synthetic example site; with ``--pictures`` the stores whose pictures
-check_pictures.js knows exactly (a tilted plane, a flat map). Prints one line of JSON (the addresses and, for a few
-tiles, what Python reads there), then serves until its input closes: when the check ends, however it ends (even
-killed), its end of the pipe closes. The check also tells it, line by line, the processes it started ("watch <pid>",
-"unwatch <pid>"); those still watched are ended then too, so no browser is left running after a check.
+check_pictures.js knows exactly (a tilted plane, a flat map); with ``--store PATH`` a store of one's own, with its
+finest layer and a place near its middle where that layer has data (for check_engine.js's camera path). Prints one
+line of JSON (the addresses and, for a few tiles, what Python reads there), then serves until its input closes: when
+the check ends, however it ends (even killed), its end of the pipe closes. The check also tells it, line by line, the
+processes it started ("watch <pid>", "unwatch <pid>"); those still watched are ended then too, so no browser is left
+running after a check.
 """
 
 import contextlib
@@ -203,6 +205,34 @@ def end_processes(pids):
                 os.killpg(pid, signal.SIGKILL)  # the browser was started as its own process group
 
 
+def given_store_plan(store):
+    """A store's finest one-band layer on top of the base (the base itself when there is none) and the place with data
+    nearest its middle, as metres east and south of the base's north-west corner (the viewer's coordinates)."""
+    layers = [layer for layer in store.layers if layer["kind"] != "bands" and layer["key"] != store.ground]
+    layers = layers or [layer for layer in store.layers if layer["key"] == store.ground]
+    finest = min(layers, key=lambda layer: layer["levels"][0]["cell"])
+    layer_grid = Grid.from_json(finest["grid"])
+    rows, cols = layer_grid.shape
+    middle_row = rows // 2
+    middle_col = cols // 2
+    reach = 500  # cells around the middle searched for data
+    top = max(0, middle_row - reach)
+    left = max(0, middle_col - reach)
+    values = store.read(finest["key"], window=(slice(top, middle_row + reach), slice(left, middle_col + reach)))
+    found_rows, found_cols = np.nonzero(np.isfinite(values))
+    if found_rows.size == 0:
+        raise ValueError(f"{finest['key']} has no data within {reach} cells of its middle")
+    distances = (found_rows + top - middle_row) ** 2 + (found_cols + left - middle_col) ** 2
+    nearest = int(np.argmin(distances))
+    x, y = layer_grid.to_xy(found_rows[nearest] + top, found_cols[nearest] + left)
+    base_west, _, _, base_north = store.grid.bounds
+    return {
+        "layer": finest["key"],
+        "cell": finest["levels"][0]["cell"],
+        "target": [float(x[()] - base_west), float(base_north - y[()])],
+    }
+
+
 def main():
     folder = tempfile.mkdtemp()
     store = small_store(folder)
@@ -213,6 +243,11 @@ def main():
         site = synthetic(Path(folder) / "synthetic.zarr")
         viewers["synthetic"] = zs.serve(site)
         readouts = readout_values(site)
+    given = None
+    if "--store" in sys.argv:
+        given_store = zs.Store.open(sys.argv[sys.argv.index("--store") + 1])
+        viewers["given"] = zs.serve(given_store)
+        given = given_store_plan(given_store)
     if "--pictures" in sys.argv:
         viewers["plane"] = zs.serve(plane_store(folder))
         viewers["flat_map"] = zs.serve(flat_map_store(folder))
@@ -264,7 +299,14 @@ def main():
         }
         views = {name: viewer.view_url for name, viewer in viewers.items()}
         line = json.dumps(
-            {"giant": giant.url, "store": served.store_url, "views": views, "expected": expected, "readouts": readouts}
+            {
+                "giant": giant.url,
+                "store": served.store_url,
+                "views": views,
+                "expected": expected,
+                "readouts": readouts,
+                "given": given,
+            }
         )
         sys.stdout.write(line + "\n")
         sys.stdout.flush()

@@ -6,6 +6,8 @@
 // errors, and the precision probe passes: on the GPU, the 2 cm line where two 1 cm tiles meet at the far corner of
 // the scene is drawn exactly where it is, with the tile's own colour 5 cm away, the same in two frames.
 // Run: node tests/viewer/check_engine.js
+// On a store of one's own: STORE=path/to/store.zarr node tests/viewer/check_engine.js (the camera path from the whole
+// store down to its finest layer's cells, near its middle; the same limits, without the giant scene's probe)
 import { finish, openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
 
 // runs in the page: the scripted camera path and what is measured along it
@@ -181,7 +183,33 @@ async function checkPrecision(chrome, url, problems) {
   }
 }
 
+async function checkGivenStore(path) {
+  const servers = await startServers(["--store", path]);
+  const chrome = await startChrome();
+  const problems = [];
+  const given = servers.given;
+  try {
+    await checkScene(chrome, `${path} (${given.layer})`, `${servers.views.given}&layer=${encodeURIComponent(given.layer)}`, {
+      target: given.target,
+      finalDistance: given.cell * 30,
+      finestCell: given.cell,
+      steps: 120,
+      wholeCovered: 0.1,
+      closeWaitMs: 300000,
+    }, problems);
+  } finally {
+    chrome.stop();
+    servers.stop();
+  }
+  if (problems.length) {
+    console.error("check_engine FAILED:\n" + problems.join("\n"));
+    process.exit(1);
+  }
+  finish(`check_engine: all good on ${path}`);
+}
+
 async function main() {
+  if (process.env.STORE) return checkGivenStore(process.env.STORE);
   const servers = await startServers(["--synthetic"]);
   const chrome = await startChrome();
   const problems = [];
