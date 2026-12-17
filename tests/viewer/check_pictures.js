@@ -185,7 +185,7 @@ const SEAMS = `async (view) => {
   const mean = (list) => list.reduce((sum, value) => sum + value, 0) / Math.max(list.length, 1);
   const depths = [...new Set(engine.maps[0].drawn.map((patch) => patch.depth))].sort();
   return {
-    ready, depths, samples: edges.length,
+    ready, depths, samples: edges.length, pixels: engine.canvas.clientWidth * engine.canvas.clientHeight,
     edgeMean: mean(edges), insideMean: mean(inside),
     edgeSharp: edges.filter((value) => value > 8).length, insideSharp: inside.filter((value) => value > 8).length,
     edgeWorst: Math.max(...edges), insideWorst: Math.max(...inside),
@@ -219,7 +219,8 @@ const COLOURS = `async (layer, distances) => {
     let tested = 0;
     let wrong = 0;
     const examples = [];
-    const offsets = [margin, 13.5, 27, 40.5, 54, 67.5, 81 - margin];
+    // places across each 81 m stripe, all at least the margin (3 pixels) from its edges
+    const offsets = [margin, 13.5, 27, 40.5, 54, 67.5, 81 - margin].filter((offset) => offset >= margin && offset <= 81 - margin);
     for (let k = 0; k < 18; k++) for (const along of offsets) {
       for (let j = 0; j < 18; j++) for (const down of offsets) {
         const east = 81 * k + along;
@@ -386,7 +387,9 @@ async function main() {
             `${result.insideMean.toFixed(2)}, ${result.insideSharp} sharp, worst ${result.insideWorst}`,
         );
         if (!result.ready) fail(`seams, ${name}: never finished loading`);
-        if (result.samples < 500) fail(`seams, ${name}: only ${result.samples} places could be measured`);
+        // at least 500 places in a 1280 x 800 picture, fewer in a smaller one (CI machines use a smaller window)
+        const fewest = Math.round((500 * result.pixels) / (1280 * 800));
+        if (result.samples < fewest) fail(`seams, ${name}: only ${result.samples} places could be measured (at least ${fewest})`);
         if (result.edgeMean > result.insideMean * 1.06) fail(`seams, ${name}: the colour changes more across patch edges (${result.edgeMean.toFixed(2)}) than inside (${result.insideMean.toFixed(2)})`);
         if (result.edgeWorst > Math.max(2 * result.insideWorst, result.insideWorst + 20)) fail(`seams, ${name}: the worst change across a patch edge is ${result.edgeWorst}, inside ${result.insideWorst}`);
         if (result.edgeSharp > result.insideSharp * 1.5 + 10) fail(`seams, ${name}: ${result.edgeSharp} sharp changes across patch edges, ${result.insideSharp} inside`);
