@@ -3,10 +3,16 @@
 Starts the giant test scene and a small store (terrain, a layer with explicit levels, a band layer), and the viewer
 for each; with ``--synthetic`` also the synthetic example site; with ``--pictures`` the stores whose pictures
 check_pictures.js knows exactly (a tilted plane, a flat map). Prints one line of JSON (the addresses and, for a few
-tiles, what Python reads there), then serves until its input closes.
+tiles, what Python reads there), then serves until its input closes: when the check ends, however it ends (even
+killed), its end of the pipe closes. The check also tells it, line by line, the processes it started ("watch <pid>",
+"unwatch <pid>"); those still watched are ended then too, so no browser is left running after a check.
 """
 
+import contextlib
 import json
+import os
+import signal
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -170,6 +176,33 @@ def readout_values(site):
     return cells
 
 
+def serve_until_the_check_ends():
+    """Wait until the check closes our input (it ended, or was killed); the processes it still asked us to watch."""
+    watched = set()
+    for line in sys.stdin:
+        command, _, pid = line.strip().partition(" ")
+        if command == "watch":
+            watched.add(int(pid))
+        elif command == "unwatch":
+            watched.discard(int(pid))
+    return watched
+
+
+def end_processes(pids):
+    """End processes (and their children: a browser's own processes) that a check left running."""
+    for pid in pids:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)  # the browser was started as its own process group
+
+
 def main():
     folder = tempfile.mkdtemp()
     store = small_store(folder)
@@ -235,11 +268,12 @@ def main():
         )
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
-        sys.stdin.read()  # serve until the check closes our input
+        watched = serve_until_the_check_ends()
     for name, viewer in viewers.items():
         if name != "store":
             viewer.close()
     giant.close()
+    end_processes(watched)
 
 
 if __name__ == "__main__":

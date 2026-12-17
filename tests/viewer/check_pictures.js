@@ -14,7 +14,7 @@
 // - after 3 s of server errors at the start, the picture recovers fully.
 // Run: node tests/viewer/check_pictures.js   (ONLY=edge,colours runs some parts: shading, holes, edge, seams,
 // colours, flat, level, outage)
-import { openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
+import { finish, openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
 
 // the camera looking straight down at a point from a distance
 const LOOK_DOWN = `
@@ -451,7 +451,7 @@ async function main() {
     console.error("check_pictures FAILED:\n" + problems.join("\n"));
     process.exit(1);
   }
-  console.log("check_pictures: all good");
+  finish("check_pictures: all good");
 }
 
 main().catch((error) => {

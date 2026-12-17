@@ -1,12 +1,73 @@
 // Shared by the headless viewer checks: start the Python servers, start Chrome, and drive a page through the
 // DevTools protocol (Node's own WebSocket; no npm packages).
-import { spawn } from "node:child_process";
+//
+// Nothing a check starts may outlive it. Its browsers and servers are ended when it exits, fails or is interrupted;
+// the Python server also ends the browsers when the check's end of its pipe closes (so even a check killed outright
+// leaves nothing running); and every check stops itself after a time limit.
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 export const PYTHON = process.env.PYTHON || (existsSync(".venv/Scripts/python.exe") ? ".venv/Scripts/python.exe" : "python");
+
+// how long a check may run before it stops itself (CI draws in software, far slower); CHECK_TIME_LIMIT_MS overrides
+const TIME_LIMIT_MS = Number(process.env.CHECK_TIME_LIMIT_MS) || (process.env.CI ? 90 : 30) * 60 * 1000;
+const browsers = new Set(); // the Chrome processes started here, still running
+const servers = new Set(); // the Python servers started here, still running
+
+/** End every browser and server this check started (also called as the process exits). */
+function endEverything() {
+  for (const browser of browsers) endBrowser(browser);
+  for (const server of servers) {
+    server.stdin.end();
+    server.kill();
+  }
+  servers.clear();
+}
+
+/** End a browser with all its own processes (its GPU process, its pages). */
+function endBrowser(browser) {
+  browsers.delete(browser);
+  for (const server of servers) server.stdin.write(`unwatch ${browser.pid}\n`);
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(browser.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+  } else {
+    try {
+      process.kill(-browser.pid, "SIGKILL"); // its process group (it was started as one)
+    } catch {
+      browser.kill("SIGKILL");
+    }
+  }
+}
+
+let finished = false; // set by finish(): a check that ends without it failed (a browser or server stopped under it)
+
+/** Say a check reached its end and passed (else ending is a failure, even with nothing thrown). */
+export function finish(message) {
+  finished = true;
+  console.log(message);
+}
+
+process.on("exit", (code) => {
+  endEverything();
+  if (code === 0 && !finished) {
+    console.error("the check ended without finishing (did Chrome or a server stop under it?)");
+    process.exitCode = 1;
+  }
+});
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, () => {
+    endEverything();
+    process.exit(130);
+  });
+}
+setTimeout(() => {
+  const limit = TIME_LIMIT_MS >= 60000 ? `${Math.round(TIME_LIMIT_MS / 60000)} minutes` : `${Math.round(TIME_LIMIT_MS / 1000)} seconds`;
+  console.error(`the check ran for more than ${limit}; stopping it and its browsers`);
+  process.exit(1);
+}, TIME_LIMIT_MS).unref();
 
 const CHROME_PLACES = [
   process.env.CHROME_PATH,
@@ -23,15 +84,29 @@ export async function startServers(args = []) {
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
   });
+  servers.add(helper);
+  helper.once("exit", () => servers.delete(helper));
+  for (const browser of browsers) helper.stdin.write(`watch ${browser.pid}\n`);
   const line = await new Promise((resolve, reject) => {
     createInterface({ input: helper.stdout }).once("line", resolve);
     helper.once("exit", (code) => reject(new Error(`the Python helper ended (exit ${code})`)));
   });
-  return { ...JSON.parse(line), stop: () => helper.stdin.end() };
+  return {
+    ...JSON.parse(line),
+    stop: () => {
+      servers.delete(helper);
+      helper.stdin.end(); // it ends its servers, and any browser still watched
+    },
+  };
 }
 
+// CI machines have no GPU: Chrome draws in software, many times slower, and a frame blocks the page's own work (tile
+// responses wait for it). A smaller window there keeps frames to a few hundred milliseconds; every check's limits
+// are relative to the picture, and 1 cm cells still span about 10 pixels in the giant scene's close-up.
+const WINDOW = process.env.CI ? [720, 450] : [1280, 800];
+
 /** Start a headless Chrome with its own profile; returns {port, stop}. */
-export async function startChrome({ width = 1280, height = 800 } = {}) {
+export async function startChrome({ width = WINDOW[0], height = WINDOW[1] } = {}) {
   const chrome = CHROME_PLACES.find((place) => place && existsSync(place));
   if (!chrome) throw new Error("no Chrome found (set CHROME_PATH)");
   const profile = mkdtempSync(join(tmpdir(), "zarrscape-check-"));
@@ -59,8 +134,11 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
       "--no-default-browser-check",
       "about:blank",
     ],
-    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
+    // its own process group on Linux and macOS, so it can be ended with every process it starts
+    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true, detached: process.platform !== "win32" },
   );
+  browsers.add(process_);
+  for (const server of servers) server.stdin.write(`watch ${process_.pid}\n`); // the server ends it if we die
   let chromeSaid = "";
   process_.stderr.on("data", (chunk) => {
     chromeSaid = (chromeSaid + chunk.toString()).slice(-3000);
@@ -78,7 +156,7 @@ export async function startChrome({ width = 1280, height = 800 } = {}) {
   if (!port) throw new Error(`Chrome didn't start its DevTools port; it said:
 ${chromeSaid}`);
   const stop = () => {
-    process_.kill();
+    endBrowser(process_);
     // the throwaway profile; Chrome may still hold a file in it for a moment (Windows), and that is no failure
     setTimeout(() => {
       try {
@@ -107,6 +185,11 @@ export async function openPage(port, url, { before = null } = {}) {
   const waiting = new Map();
   const errors = [];
   const missing = [];
+  // if the page or Chrome goes away, everything still waiting fails (else the check would end quietly, as passed)
+  socket.addEventListener("close", () => {
+    for (const { reject } of waiting.values()) reject(new Error("Chrome closed the page (did it crash?)"));
+    waiting.clear();
+  });
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
     if (message.id && waiting.has(message.id)) {

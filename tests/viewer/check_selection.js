@@ -302,12 +302,17 @@ function tilesWanted(engine, chosen) {
     // a server that never answers: the request ends only when it is aborted, with the abort's reason
     tile: (level, row, col, band, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
   };
-  const pool = new TilePool({ reader: hanging, renderer: { slots: 4, upload() {} }, requestTimeoutMs: 50 });
+  let redraws = 0;
+  const pool = new TilePool({ reader: hanging, renderer: { slots: 4, upload() {} }, requestTimeoutMs: 50, onChange: () => redraws++ });
   pool.update(new Map([["hung", { request: { level: {}, row: 0, col: 0, source: { band: null } }, priority: 0 }]]), 1);
   const startedLoading = pool.loading.has("hung");
   await new Promise((resolve) => setTimeout(resolve, 200));
   expect(startedLoading && !pool.loading.has("hung") && pool.failures.get("hung")?.count === 1,
     `a hung request: loading ${pool.loading.has("hung")}, failures ${JSON.stringify(pool.failures.get("hung"))}`);
+  // a failure doesn't ask for a new frame (a page whose server is gone stays idle); closing stops its next tries
+  expect(redraws === 0, `a failed tile asked for ${redraws} new frames`);
+  pool.close();
+  expect(pool.retries.size === 0 && pool.loading.size === 0, "closing the pool left tries or loads running");
 }
 
 // stored values are printed as Python (and numpy, for float32) prints them

@@ -17,7 +17,7 @@
 // - no console errors.
 // Run: node tests/viewer/check_interface.js   (ONLY=pickers,taps runs some parts: layers, bars, linked, pickers,
 // taps, pin, scale)
-import { openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
+import { finish, openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
 
 const problems = [];
 function expect(condition, message) {
@@ -379,7 +379,7 @@ async function main() {
     console.error("check_interface FAILED:\n" + problems.join("\n"));
     process.exit(1);
   }
-  console.log("check_interface: all good");
+  finish("check_interface: all good");
 }
 
 main().catch((error) => {

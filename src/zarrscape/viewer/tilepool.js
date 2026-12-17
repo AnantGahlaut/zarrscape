@@ -46,6 +46,17 @@ export class TilePool {
     this.errors = []; // messages of tiles that keep failing
     this.wanted = new Map(); // key -> {request, priority}: this frame's
     this.frame = 0;
+    this.retries = new Set(); // timers of failed tiles' next tries
+    this.closed = false;
+  }
+
+  /** Stop: cancel every tile loading and every try still to come (nothing more is fetched). */
+  close() {
+    this.closed = true;
+    for (const timer of this.retries) clearTimeout(timer);
+    this.retries.clear();
+    for (const loading of this.loading.values()) loading.controller.abort();
+    this.loading.clear();
   }
 
   /** How many tiles the GPU holds at most. */
@@ -94,6 +105,7 @@ export class TilePool {
 
   /** Start the most wanted tiles that aren't loading yet; cancel the ones nobody wants any more. */
   load() {
+    if (this.closed) return;
     for (const [key, loading] of this.loading) {
       if (this.wanted.has(key)) {
         loading.wanted = this.frame;
@@ -126,6 +138,7 @@ export class TilePool {
       .then((codes) => {
         this.failures.delete(key);
         this.received(key, request, codes);
+        this.onChange(); // a tile to draw (or one known to be empty)
       })
       .catch((error) => {
         if (error.name !== "AbortError") this.failed(key, error); // cancelled because unwanted: no failure
@@ -133,7 +146,6 @@ export class TilePool {
       .finally(() => {
         clearTimeout(timer);
         if (this.loading.get(key)?.controller === controller) this.loading.delete(key);
-        this.onChange();
         this.load(); // the next wanted tile at once, not at the next frame (frames may be slow)
       });
   }
@@ -157,7 +169,13 @@ export class TilePool {
     const message = String(error.message || error);
     remember(this.failures, key, { count, retryAt: performance.now() + delay, message });
     if (count === REPORT_AFTER_FAILURES && this.errors.length < MAX_ERRORS_KEPT) this.errors.push(message);
-    setTimeout(() => this.onChange(), delay + 10);
+    // tried again by loading alone: a failure changes nothing on screen, so it never makes the picture redraw (a
+    // page left open after its server stopped stays idle)
+    const timer = setTimeout(() => {
+      this.retries.delete(timer);
+      this.load();
+    }, delay + 10);
+    this.retries.add(timer);
   }
 
   /**

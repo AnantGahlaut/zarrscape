@@ -6,7 +6,7 @@
 // errors, and the precision probe passes: on the GPU, the 2 cm line where two 1 cm tiles meet at the far corner of
 // the scene is drawn exactly where it is, with the tile's own colour 5 cm away, the same in two frames.
 // Run: node tests/viewer/check_engine.js
-import { openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
+import { finish, openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
 
 // runs in the page: the scripted camera path and what is measured along it
 const CAMERA_PATH = `async (spec) => {
@@ -208,7 +208,7 @@ async function main() {
     console.error("check_engine FAILED:\n" + problems.join("\n"));
     process.exit(1);
   }
-  console.log("check_engine: all good");
+  finish("check_engine: all good");
 }
 
 main().catch((error) => {
