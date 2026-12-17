@@ -231,6 +231,15 @@ class Store:
             For a base without a CRS, a CRS that isn't projected metres, a bad resolution or resampling, an existing
             store without ``overwrite`` (or a folder that isn't a store), a bad ``tiles_per_shard`` or
             ``compression_level``, or the errors of :meth:`add_layer`.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid), title="Flat")
+        >>> store.ground, store.grid.shape
+        ('base', (100, 90))
+        >>> Store.create("site.zarr", "dem.tif", resolution=2.0, title="My site")  # doctest: +SKIP
         """
         store_path = Path(path)
         if tiles_per_shard < 1 or tiles_per_shard & (tiles_per_shard - 1):
@@ -352,6 +361,15 @@ class Store:
         ------
         ValueError
             If ``path`` has no ``zarrscape.json`` or its format version isn't one this zarrscape reads.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> path = tempfile.mkdtemp() + "/site.zarr"
+        >>> _ = Store.create(path, (np.full((100, 90), 2000.0), grid), title="Flat")
+        >>> Store.open(path).title
+        'Flat'
         """
         store_path = Path(path)
         description_path = store_path / DESCRIPTION_FILE
@@ -524,6 +542,17 @@ class Store:
             CRS that isn't the base's shape, a source that doesn't overlap the base, a bad resolution, resampling,
             coarsen method, nodata or precision, an unknown height unit with a map in feet, values that changed since
             an unfinished build, or the errors of ``zarrscape.kinds.pick_scale``.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid))
+        >>> store.add_layer("snow", np.full((100, 90), 1.5), date="2021-03-15", units="m")
+        >>> [layer["key"] for layer in store.layers]
+        ['base', 'snow@2021-03-15']
+        >>> store.add_layer("depth", "depth.tif", resolution="native", colormap="blues")  # doctest: +SKIP
+        >>> store.add_layer("landsat", "landsat.tif", kind="bands", bands=[4, 3, 2])  # doctest: +SKIP
         """
         if key.lower() == BASE_KEY:
             raise ValueError(f"{BASE_KEY!r} is the base's key; choose another name")
@@ -902,6 +931,11 @@ class Store:
             For the base, a missing source or transform, a change of date, or the errors of :meth:`add_layer`.
         TypeError
             For a choice :meth:`add_layer` doesn't have.
+
+        Examples
+        --------
+        >>> store.rebuild_layer("depth", resolution=6.0)  # doctest: +SKIP
+        >>> store.rebuild_layer("depth", source="depth_v2.tif")  # doctest: +SKIP
         """
         if key == BASE_KEY:
             raise ValueError("the base is rebuilt with rebuild(), which moves every layer onto the new base")
@@ -959,6 +993,10 @@ class Store:
             new base, before anything is built; or the errors of :meth:`create` and :meth:`add_layer`.
         TypeError
             For a choice :meth:`add_layer` doesn't have.
+
+        Examples
+        --------
+        >>> store.rebuild(resolution=5.0)  # doctest: +SKIP
         """
         sources = sources or {}
         transforms = transforms or {}
@@ -1094,6 +1132,15 @@ class Store:
         ------
         ValueError
             If the layer isn't a terrain layer.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid))
+        >>> store.set_ground(None)  # a flat map: no 3D terrain
+        >>> store.ground is None
+        True
         """
         if key is not None and self._layer(key)["kind"] != "terrain":
             raise ValueError(f"the ground must be a terrain layer; {key!r} is {self._layer(key)['kind']!r}")
@@ -1112,6 +1159,16 @@ class Store:
             For the base.
         KeyError
             For a key that isn't a layer.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid))
+        >>> store.add_layer("snow", np.full((100, 90), 1.5))
+        >>> store.remove_layer("snow")
+        >>> [layer["key"] for layer in store.layers]
+        ['base']
         """
         if key == BASE_KEY:
             raise ValueError("the base can't be removed; make a new store instead")
@@ -1163,6 +1220,18 @@ class Store:
         ValueError
             For a level that doesn't exist, ``precise`` on a layer without a precise copy or with ``level`` > 0, or a
             band the layer doesn't have (or ``band`` on a one-band layer).
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid))
+        >>> store.add_layer("snow", np.full((100, 90), 1.5))
+        >>> values = store.read("snow")
+        >>> values.shape, float(values[0, 0])
+        ((100, 90), 1.5)
+        >>> float(store.read("snow", precise=True)[0, 0])  # the full-precision copy
+        1.5
         """
         layer = self._layer(key)
         rows, cols = window if window is not None else (slice(None), slice(None))
@@ -1222,6 +1291,14 @@ class Store:
         the layer's grid, that every layer lines up with the base and lies inside it, that the ground is a terrain
         layer, that no build was left unfinished, and that a random sample of shards reads back (Zarr checks each
         shard index's checksum).
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid))
+        >>> store.validate()
+        []
         """
         problems: list[str] = []
         for layer in self._description["layers"]:
@@ -1570,12 +1647,21 @@ class _LayerBuilder:
         level_paths = [f"{self.key}/{number}" for number in range(len(self.shapes))]
         array_paths = [f"{self.folder}/{number}" for number in range(len(self.shapes))]
         for number in range(len(self.shapes)):
-            self._array(root, array_paths[number], number, "int16", NO_DATA, scales)
+            self._array(root, array_paths[number], number, "int16", NO_DATA, scales, no_data=NO_DATA)
         precise_entry = None
         if self.precise_dtype is not None:
             precise_fill = _precise_fill(self.precise_dtype, self.nodata)
-            self._array(root, f"{self.folder}/precise", 0, self.precise_dtype, precise_fill, None)
             integer_nodata = np.issubdtype(self.precise_dtype, np.integer) and self.nodata is not None
+            # floats mark no data with NaN; integers only when the source had a no-data value
+            self._array(
+                root,
+                f"{self.folder}/precise",
+                0,
+                self.precise_dtype,
+                precise_fill,
+                None,
+                no_data=precise_fill if integer_nodata else None,
+            )
             precise_entry = {
                 "path": f"{self.key}/precise",
                 "dtype": str(self.precise_dtype),
@@ -1812,13 +1898,21 @@ class _LayerBuilder:
         dtype: Any,
         fill: Any,
         scales: list[tuple[float, float]] | None,
+        *,
+        no_data: int | None = None,
     ) -> None:
-        """Create one sharded array (unless a resumed build made it already): 2D, or 3D for a band layer."""
+        """Create one sharded array (unless a resumed build made it already): 2D, or 3D for a band layer.
+
+        ``no_data`` (a code meaning "no data") is also written as the standard ``_FillValue`` attribute, which
+        xarray reads as missing values (for Zarr v3 it doesn't take the array's fill value as one).
+        """
         if _exists(root, path):
             return
         shard = self.shard_sizes[level]
         cell = self.layer_grid.cell[0] * self.factors[level]
         attributes: dict[str, Any] = {"cell": cell}
+        if no_data is not None:
+            attributes["_FillValue"] = int(no_data)
         if self.band_names is None:
             shape: tuple[int, ...] = self.shapes[level]
             chunks: tuple[int, ...] = (TILE_SIZE, TILE_SIZE)

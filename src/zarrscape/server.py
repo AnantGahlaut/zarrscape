@@ -138,14 +138,40 @@ class Server:
         return self._http.presence.ever
 
     def unviewed_for(self) -> float:
-        """Seconds since the last viewer page closed (0 while one is open, or if none has opened yet)."""
+        """Seconds since the last viewer page closed (0 while one is open, or if none has opened yet).
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import numpy as np
+        >>> from zarrscape import Grid, Store
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid))
+        >>> server = serve(store)
+        >>> server.unviewed_for()  # no viewer page has opened yet
+        0.0
+        >>> server.close()
+        """
         presence = self._http.presence
         if presence.count or not presence.ever:
             return 0.0
         return time.monotonic() - presence.last_left
 
     def close(self) -> None:
-        """Stop the server, ending every open connection (calling it again does nothing)."""
+        """Stop the server, ending every open connection (calling it again does nothing).
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import numpy as np
+        >>> from zarrscape import Grid, Store
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> store = Store.create(tempfile.mkdtemp() + "/site.zarr", (np.full((100, 90), 2000.0), grid))
+        >>> server = serve(store)
+        >>> server.close()
+        >>> server.closed
+        True
+        """
         with self._close_lock:
             if self._closed:
                 return

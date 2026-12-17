@@ -98,6 +98,12 @@ class Grid:
         ------
         ValueError
             If the file has no coordinate reference system.
+
+        Examples
+        --------
+        >>> grid = Grid.from_raster("dem.tif")  # doctest: +SKIP
+        >>> grid.cell, grid.shape  # doctest: +SKIP
+        ((3.0, 3.0), (5515, 5059))
         """
         with rasterio.open(path) as source:
             if source.crs is None:
@@ -238,6 +244,12 @@ class Grid:
         ------
         ValueError
             If ``n`` is negative.
+
+        Examples
+        --------
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> grid.level(1).cell, grid.level(1).shape
+        ((20.0, 20.0), (50, 45))
         """
         if n < 0:
             raise ValueError(f"levels start at 0, got {n}")
@@ -356,6 +368,13 @@ class Grid:
         """Describe the grid for ``zarrscape.json``: ``{"crs_wkt", "epsg", "transform", "shape"}``.
 
         ``epsg`` is given only for an exact match (for people and other tools); the WKT is what rebuilds the CRS.
+
+        Examples
+        --------
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> description = grid.to_json()
+        >>> description["epsg"], description["shape"]
+        (32611, [100, 90])
         """
         return {
             "crs_wkt": self.crs.to_wkt(),
@@ -366,7 +385,14 @@ class Grid:
 
     @classmethod
     def from_json(cls, description: dict[str, Any]) -> "Grid":
-        """Rebuild a grid from :meth:`to_json`'s description (from the WKT, so the CRS comes back exactly)."""
+        """Rebuild a grid from :meth:`to_json`'s description (from the WKT, so the CRS comes back exactly).
+
+        Examples
+        --------
+        >>> grid = Grid(32611, (10.0, 0.0, 600000.0, 0.0, -10.0, 5000000.0), (100, 90))
+        >>> Grid.from_json(grid.to_json()) == grid
+        True
+        """
         crs = CRS.from_wkt(description["crs_wkt"])
         transform = [float(number) for number in description["transform"]]
         rows, cols = description["shape"]

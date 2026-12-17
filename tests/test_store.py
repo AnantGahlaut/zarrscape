@@ -171,6 +171,22 @@ def test_xarray_opens_a_layer_with_its_levels_decoded(store):
     assert np.nanmax(np.abs(decoded - terrain())) <= store.layers[0]["scale_factor"] / 2 + 1e-6
 
 
+def test_xarray_reads_no_data_as_nan_and_keeps_an_integer_layers_zeros(store):
+    snow = np.where(terrain() > 2100, 1.5, np.nan)
+    store.add_layer("snow", snow)
+    codes = (np.round(terrain() / 100) % 3).astype("uint8")  # zeros are a class here: no no-data value
+    store.add_layer("landcover", codes, kind="categorical")
+    with_no_data = np.where(terrain() > 2200, 9, codes).astype("int32")
+    store.add_layer("zones", with_no_data, kind="categorical", nodata=9)
+    snow_read = xarray.open_zarr(store.path, group="snow", consolidated=False)
+    assert np.array_equal(np.isnan(snow_read["0"].values), np.isnan(snow))
+    assert np.array_equal(np.isnan(snow_read["precise"].values), np.isnan(snow))
+    landcover = xarray.open_zarr(store.path, group="landcover", consolidated=False)
+    assert np.array_equal(landcover["0"].values, codes) and np.array_equal(landcover["precise"].values, codes)
+    zones = xarray.open_zarr(store.path, group="zones", consolidated=False)
+    assert np.array_equal(np.isnan(zones["precise"].values), with_no_data == 9)
+
+
 def tile_from_shard_bytes(store_path, level, tile_row, tile_col, band=None):
     """Read one tile the way the viewer does, from zarrscape.json's rules alone.
 
