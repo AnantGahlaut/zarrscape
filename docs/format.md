@@ -61,6 +61,10 @@ Each layer:
 - **Codes.** Every level is `int16`. A value is `code * scale_factor + add_offset`; the code `-32768` (the fill
   value) means no data. A level's `zarr.json` repeats `scale_factor`, `add_offset`, `_FillValue` (-32768) and
   `cell` in its attributes, so CF-aware readers such as xarray decode the values and mask no data themselves.
+- **Band layers** keep a step per band: their levels' attributes hold `band_names`, `band_scale_factors` and
+  `band_add_offsets` (the same as the layer's `bands` entries), and band `b`'s value is
+  `code * band_scale_factors[b] + band_add_offsets[b]`. CF has no per-band scale, so xarray gives a band layer's
+  codes (as floats, no data masked); decode them with those lists.
 - **Shape and dimensions.** `[rows, cols]`, row 0 the northern edge, with dimension names `y<level>` and `x<level>`.
   A band layer's levels are `[bands, rows, cols]` (dimension names `band`, `y<level>`, `x<level>`).
 - **Levels.** Level 0 is the layer's own cells. By default each next level has cells twice as wide; a layer can
@@ -137,4 +141,5 @@ snow = xarray.open_zarr("site.zarr", group="snow@2021-03-15", consolidated=False
 level_0 = snow["0"]          # decoded with scale_factor and add_offset; NaN where there is no data
 ```
 
-zarr-python (`zarr.open_group("site.zarr")["snow@2021-03-15/0"]`) gives the int16 codes.
+zarr-python (`zarr.open_group("site.zarr")["snow@2021-03-15/0"]`) gives the int16 codes. For a band layer, xarray
+gives codes too; decode each band with its `band_scale_factors` and `band_add_offsets` (see [Arrays](#arrays)).

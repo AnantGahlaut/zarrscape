@@ -123,7 +123,7 @@ def run(parser: argparse.ArgumentParser, argv: list[str] | None) -> int:
         return 0
     try:
         return int(command(arguments))
-    except (ValueError, FileExistsError, FileNotFoundError, NotADirectoryError) as error:
+    except (ValueError, OSError) as error:  # input problems, missing or unwritable files: one line, no traceback
         print(f"zarrscape: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

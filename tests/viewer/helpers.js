@@ -27,10 +27,19 @@ function endEverything() {
   servers.clear();
 }
 
-/** End a browser with all its own processes (its GPU process, its pages). */
+/** Tell every running server a line ("watch <pid>", "unwatch <pid>"); one that just ended is skipped. */
+function tellServers(line) {
+  for (const server of servers) {
+    if (server.exitCode === null && server.signalCode === null && server.stdin.writable) server.stdin.write(line);
+  }
+}
+
+/** End a browser with all its own processes (its GPU process, its pages); one that already ended is left alone. */
 function endBrowser(browser) {
   browsers.delete(browser);
-  for (const server of servers) server.stdin.write(`unwatch ${browser.pid}\n`);
+  tellServers(`unwatch ${browser.pid}\n`);
+  // its process number may already belong to another program (Windows reuses them soon)
+  if (browser.exitCode !== null || browser.signalCode !== null) return;
   if (process.platform === "win32") {
     spawnSync("taskkill", ["/PID", String(browser.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
   } else {
@@ -86,6 +95,7 @@ export async function startServers(args = []) {
   });
   servers.add(helper);
   helper.once("exit", () => servers.delete(helper));
+  helper.stdin.on("error", () => {}); // a write as it ends (EPIPE): it is ending anyway
   for (const browser of browsers) helper.stdin.write(`watch ${browser.pid}\n`);
   const line = await new Promise((resolve, reject) => {
     createInterface({ input: helper.stdout }).once("line", resolve);
@@ -138,7 +148,11 @@ export async function startChrome({ width = WINDOW[0], height = WINDOW[1] } = {}
     { stdio: ["ignore", "ignore", "pipe"], windowsHide: true, detached: process.platform !== "win32" },
   );
   browsers.add(process_);
-  for (const server of servers) server.stdin.write(`watch ${process_.pid}\n`); // the server ends it if we die
+  tellServers(`watch ${process_.pid}\n`); // the server ends it if we die
+  process_.once("exit", () => {
+    // ended by itself (a crash): forget it, so its process number is never ended later
+    if (browsers.delete(process_)) tellServers(`unwatch ${process_.pid}\n`);
+  });
   let chromeSaid = "";
   process_.stderr.on("data", (chunk) => {
     chromeSaid = (chromeSaid + chunk.toString()).slice(-3000);

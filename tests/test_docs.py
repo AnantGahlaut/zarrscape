@@ -108,3 +108,21 @@ def test_the_format_docs_xarray_example_decodes_values_and_no_data(store, monkey
     expected = store.read("snow@2021-03-15")
     assert np.array_equal(np.isnan(level_0), np.isnan(expected))
     assert np.nanmax(np.abs(level_0 - expected)) <= store.layers[1]["scale_factor"] / 2 + 1e-9
+
+
+def test_a_band_layer_decodes_with_its_per_band_steps_as_the_format_docs_say(store):
+    import xarray
+
+    heights = store.read("base")
+    red = (heights - 2000) / 300
+    green = np.where(heights > 2200, np.nan, 200.0)
+    store.add_layer("image", [(red, store.grid), (green, store.grid)], kind="bands", band_names=["red", "green"])
+    codes = xarray.open_zarr(store.path, group="image", consolidated=False)["0"]
+    steps = codes.attrs["band_scale_factors"]
+    offsets = codes.attrs["band_add_offsets"]
+    assert codes.attrs["band_names"] == ["red", "green"]
+    for band, name in enumerate(["red", "green"]):
+        decoded = codes.values[band] * steps[band] + offsets[band]
+        expected = store.read("image", band=name)
+        assert np.array_equal(np.isnan(decoded), np.isnan(expected))
+        assert np.allclose(decoded, expected, rtol=1e-6, atol=1e-6, equal_nan=True)  # xarray's codes are float32

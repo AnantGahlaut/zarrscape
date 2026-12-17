@@ -15,8 +15,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   full-precision copy beside the int16 tiles. Builds run in parallel, in bounded memory whatever the size, and resume
   where they stopped. `rebuild_layer` and `rebuild` remake layers from their saved recipes; `read`, `validate`,
   `describe`, `set_ground` and `remove_layer`.
-- **The store format** (version 0.1): Zarr v3 with sharding, readable by zarr-python and xarray (values decoded,
-  no data as NaN), plus `zarrscape.json` for the viewer. See
+- **The store format** (version 0.1): Zarr v3 with sharding, readable by zarr-python and xarray (one-band layers
+  decoded, no data as NaN), plus `zarrscape.json` for the viewer. See
   [docs/format.md](https://github.com/AnantGahlaut/zarrscape/blob/main/docs/format.md).
 - **The viewer**, in WebGL 2: the terrain in 3D with any layer draped on it, streamed tile by tile at the detail the
   view needs, from a site's whole extent down to 1 cm cells. Up to four linked maps on one camera; a layer menu per

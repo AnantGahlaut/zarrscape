@@ -118,21 +118,21 @@ def publish(
     copied = local if store_url is None else None  # the store copied into the folder, if it is
     viewer_files = sorted(path for path in VIEWER_FOLDER.iterdir() if path.suffix in VIEWER_SUFFIXES)
     names = [path.name for path in viewer_files] + [PAGE_FILE, NO_JEKYLL]
-    if copied is not None:
-        if copied.path.name in names:
-            raise ValueError(f"a store named {copied.path.name!r} would replace one of the viewer's files; rename it")
-        names.append(copied.path.name)
     folder = Path(folder)
-    _make_room(folder, names, overwrite)
+    keep = None if local is None else local.path.resolve()  # the store being published: never touched
+    if keep is not None and folder.resolve().is_relative_to(keep):
+        raise ValueError(f"{folder} is inside the store {keep}; publish to a folder outside it")
+    if copied is not None:
+        store_name = copied.path.resolve().name  # the folder's own name, also for "." or a path ending in ".."
+        if store_name.casefold() in {name.casefold() for name in names}:
+            raise ValueError(f"a store named {store_name!r} would replace one of the viewer's files; rename it")
+        names.append(store_name)
+    _make_room(folder, names, overwrite, keep)
 
     folder.mkdir(parents=True, exist_ok=True)
-    for path in viewer_files:
-        shutil.copyfile(path, folder / path.name)
+    # the page file first: it lists what this publish writes, so a publish that fails part-way can be replaced
     if copied is not None:
-        ignored = shutil.ignore_patterns(BUILD_FOLDER, REBUILD_FOLDER)  # unfinished builds stay behind
-        shutil.copytree(copied.path, folder / copied.path.name, ignore=ignored)
-        _warn_if_too_big_for_pages(folder / copied.path.name)
-        address_store = copied.path.name
+        address_store = urllib.parse.quote(store_name)  # a folder name, as a URL path ("#" and "%" escaped)
     else:
         address_store = store_url if store_url is not None else str(store)
     address = urllib.parse.urlencode(
@@ -141,15 +141,22 @@ def publish(
     page = {"address": address, "files": names}
     (folder / PAGE_FILE).write_text(json.dumps(page, indent=1) + "\n", encoding="utf-8")
     (folder / NO_JEKYLL).write_text("", encoding="utf-8")
+    for path in viewer_files:
+        shutil.copyfile(path, folder / path.name)
+    if copied is not None:
+        ignored = shutil.ignore_patterns(BUILD_FOLDER, REBUILD_FOLDER)  # unfinished builds stay behind
+        shutil.copytree(copied.path, folder / store_name, ignore=ignored)
+        _warn_if_too_big_for_pages(folder / store_name)
     return folder
 
 
-def _make_room(folder: Path, names: list[str], overwrite: bool) -> None:
+def _make_room(folder: Path, names: list[str], overwrite: bool, keep: Path | None) -> None:
     """Check that ``names`` can be written in ``folder`` and remove those an earlier publish wrote (``overwrite``).
 
-    Nothing is removed unless every name can be: a file publish didn't write is never replaced. An earlier publish's
-    list is trusted only for what publish writes: the viewer's files, its own two files, and stores (folders holding a
-    store description), so an edited list can't make it remove anything else.
+    Nothing is removed unless every name can be: a file publish didn't write is never replaced, nor a link (or
+    junction), nor anything holding ``keep`` (the store being published). An earlier publish's list is trusted only
+    for what publish writes: the viewer's files, its own two files, and stores (folders holding a store
+    description), so an edited list can't make it remove anything else.
     """
     if not folder.exists():
         return
@@ -159,12 +166,17 @@ def _make_room(folder: Path, names: list[str], overwrite: bool) -> None:
     page_file = folder / PAGE_FILE
     if page_file.is_file():
         try:
-            earlier = set(json.loads(page_file.read_text(encoding="utf-8")).get("files", []))
+            listed = json.loads(page_file.read_text(encoding="utf-8")).get("files", [])
         except (ValueError, AttributeError):
-            earlier = set()
+            listed = []
+        earlier = (
+            {name for name in listed if isinstance(name, str) and _entry_name(name)}
+            if isinstance(listed, list)
+            else set()
+        )
         earlier.add(PAGE_FILE)
-    present = [name for name in names if (folder / name).exists() or (folder / name).is_symlink()]
-    foreign = [name for name in present if name not in earlier or (folder / name).is_symlink()]
+    present = [name for name in names if (folder / name).exists() or _is_link(folder / name)]
+    foreign = [name for name in present if name not in earlier or _is_link(folder / name)]
     if foreign:
         raise FileExistsError(
             f"{folder} already holds {', '.join(foreign[:5])}, which publish didn't write; "
@@ -172,16 +184,37 @@ def _make_room(folder: Path, names: list[str], overwrite: bool) -> None:
         )
     if present and not overwrite:
         raise FileExistsError(f"{folder} holds an earlier publish; pass overwrite=True to replace it")
-    for name in earlier:
-        if name in ("", ".", "..") or "/" in name or "\\" in name or ":" in name:
-            continue  # only names of entries directly in this folder
+    removals = []
+    for name in sorted(earlier):
         path = folder / name
-        if path.is_symlink() or not path.exists():
+        if _is_link(path) or not path.exists():
             continue
-        if path.is_file() and (name in (PAGE_FILE, NO_JEKYLL) or path.suffix in VIEWER_SUFFIXES):
-            path.unlink()
-        elif path.is_dir() and (path / DESCRIPTION_FILE).is_file():
+        written_file = path.is_file() and (name in (PAGE_FILE, NO_JEKYLL) or path.suffix in VIEWER_SUFFIXES)
+        written_store = path.is_dir() and (path / DESCRIPTION_FILE).is_file()
+        if written_file or written_store:
+            removals.append(path)
+    for path in removals:
+        if keep is not None and keep.is_relative_to(path.resolve()):
+            raise ValueError(
+                f"the store being published, {keep}, is the earlier publish's copy in {folder}; publish from the "
+                "original store, or copy this one somewhere else first"
+            )
+    for path in removals:
+        if path.is_dir():
             shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
+def _entry_name(name: str) -> bool:
+    """Whether ``name`` names an entry directly in a folder (not a path, a drive, "." or "..")."""
+    pure = Path(name)
+    return name not in (".", "..") and not pure.anchor and pure.parts == (name,)
+
+
+def _is_link(path: Path) -> bool:
+    """Whether ``path`` is a symbolic link or (Windows) a junction: never followed or replaced."""
+    return path.is_symlink() or path.is_junction()
 
 
 def _warn_if_too_big_for_pages(store_folder: Path) -> None:

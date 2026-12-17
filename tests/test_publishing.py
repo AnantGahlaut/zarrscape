@@ -1,5 +1,7 @@
 import http.server
 import json
+import shutil
+import sys
 import threading
 import urllib.parse
 import urllib.request
@@ -97,7 +99,7 @@ def test_an_edited_page_file_cannot_make_an_overwrite_remove_other_things(store,
     (folder / ".git" / "config").write_text("kept")
     (folder / "notes.txt").write_text("kept")
     page = json.loads((folder / PAGE_FILE).read_text(encoding="utf-8"))
-    page["files"] += [".git", "notes.txt", "../outside", "C:/Windows"]
+    page["files"] += [".git", "notes.txt", "../outside", "C:/Windows", 7, None, ["index.html"]]
     (folder / PAGE_FILE).write_text(json.dumps(page), encoding="utf-8")
     publish(store, folder, overwrite=True)
     assert (folder / ".git" / "config").read_text() == "kept"
@@ -146,3 +148,71 @@ def test_a_plain_web_server_without_byte_ranges_serves_the_page(store, tmp_path)
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_the_store_being_published_is_never_removed_even_when_it_is_the_earlier_copy(store, tmp_path):
+    folder = publish(store, tmp_path / "page")
+    copy = Store.open(folder / "site.zarr")
+    for store_url in (None, "https://example.org/site.zarr"):
+        with pytest.raises(ValueError, match="earlier publish's copy"):
+            publish(copy, folder, overwrite=True, store_url=store_url)
+        assert copy.validate() == []  # all still there
+    assert (folder / PAGE_FILE).is_file() and (folder / "index.html").is_file()  # nothing was removed
+
+
+def test_a_folder_inside_the_store_is_refused(store):
+    with pytest.raises(ValueError, match="inside the store"):
+        publish(store, store.path / "web")
+    assert not (store.path / "web").exists()
+
+
+def test_a_publish_that_failed_part_way_can_be_replaced(store, tmp_path, monkeypatch):
+    def full_disk(*arguments, **keywords):
+        raise OSError("no space left on the device")
+
+    monkeypatch.setattr(shutil, "copytree", full_disk)
+    with pytest.raises(OSError, match="no space"):
+        publish(store, tmp_path / "page")
+    monkeypatch.undo()
+    folder = publish(store, tmp_path / "page", overwrite=True)
+    assert Store.open(folder / "site.zarr").validate() == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows folder links")
+def test_a_junction_is_never_followed_or_replaced(store, tmp_path):
+    import _winapi
+
+    folder = publish(store, tmp_path / "page")
+    shutil.rmtree(folder / "site.zarr")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "zarrscape.json").write_text("{}")
+    (outside / "kept.txt").write_text("kept")
+    _winapi.CreateJunction(str(outside), str(folder / "site.zarr"))
+    with pytest.raises(FileExistsError, match="didn't write"):
+        publish(store, folder, overwrite=True)
+    assert (outside / "kept.txt").read_text() == "kept"
+    assert (folder / PAGE_FILE).is_file() and (folder / "index.html").is_file()  # nothing was removed
+
+
+def test_a_store_given_as_dot_is_named_by_its_folder(store, tmp_path, monkeypatch):
+    monkeypatch.chdir(store.path)
+    folder = publish(".", tmp_path / "page")
+    assert (folder / "site.zarr" / "zarrscape.json").is_file()
+    assert address_of(folder)["store"] == ["site.zarr"]
+
+
+def test_a_store_named_like_a_viewer_file_in_any_case_is_refused(store, tmp_path):
+    renamed = Store.open(store.path.rename(tmp_path / "Index.HTML"))
+    with pytest.raises(ValueError, match="viewer's files"):
+        publish(renamed, tmp_path / "page")
+    assert not (tmp_path / "page").exists()
+
+
+def test_a_store_name_with_url_characters_is_escaped_in_the_address(store, tmp_path):
+    renamed = Store.open(store.path.rename(tmp_path / "50% snow #2.zarr"))
+    folder = publish(renamed, tmp_path / "page")
+    reference = address_of(folder)["store"][0]  # what the page reads from its address
+    assert reference == "50%25%20snow%20%232.zarr"  # a URL path: "#" isn't a fragment, "%" isn't an escape
+    assert urllib.parse.unquote(reference) == "50% snow #2.zarr"
+    assert (folder / "50% snow #2.zarr" / "zarrscape.json").is_file()
