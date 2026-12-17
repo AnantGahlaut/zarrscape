@@ -4,16 +4,46 @@
 // size, metres); detail (1: about one data cell per pixel; 2 finer, 0.5 coarser); tiles (how many the GPU holds);
 // menu (0 hides each map's layer name and drop-down); legend, info, scale, north (0 hides them); stats (1 shows
 // frame times); checks (1 keeps the drawn picture readable, for the headless checks).
+// A published folder (zarrscape.publish) has no store in its address: zarrscape-page.json next to this page gives the
+// store and options, and the address's own options override them.
 
 import { Engine } from "./engine.js";
 import { attachControls } from "./input.js";
 import { Overlay } from "./overlay.js";
 
-const options = readOptions(new URLSearchParams(location.search));
+const PAGE_FILE = "zarrscape-page.json";
 
-// tell zarrscape this page is open: it stops its local server once every viewer page is closed
-if (["127.0.0.1", "localhost"].includes(location.hostname)) {
-  new EventSource("/_zarrscape/presence");
+const address = new URLSearchParams(location.search);
+const page = address.has("store") ? null : await publishedPage();
+const options = readOptions(page ? withPageDefaults(page, address) : address);
+
+// tell zarrscape's own server this page is open: it stops once every viewer page is closed (a published page, or
+// any host without that server, has nothing to tell)
+if (!page && ["127.0.0.1", "localhost"].includes(location.hostname)) {
+  new EventSource("/_zarrscape/presence"); // another server answers 404, and the browser then stops asking
+}
+
+/** A published folder's page settings ({address: "store=...&layer=..."}), or null when there are none. */
+async function publishedPage() {
+  try {
+    const response = await fetch(PAGE_FILE, { cache: "no-cache" });
+    if (!response.ok) return null;
+    const settings = await response.json();
+    return typeof settings.address === "string" ? settings : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The published page's options, each replaced by the address's own when it has that option; the store resolved. */
+function withPageDefaults(settings, own) {
+  const merged = new URLSearchParams(settings.address);
+  for (const name of new Set(own.keys())) {
+    merged.delete(name);
+    for (const value of own.getAll(name)) merged.append(name, value);
+  }
+  if (merged.has("store")) merged.set("store", new URL(merged.get("store"), location.href).href);
+  return merged;
 }
 
 async function start() {

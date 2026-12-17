@@ -19,6 +19,7 @@ What sits over the picture:
 - `overlay.js` places it all and handles the hidden keys.
 - `panels.js` (each map's layer picker from `picker.js`, colour bar and resolution), `compass.js` (the north arrow
   and scale bar), `pin.js` (a tapped value, pinned to the ground) with `readout.js` (the values) and `format.js`.
-- `main.js` reads the options from the page's address and starts everything.
+- `main.js` reads the options from the page's address (a published folder: from `zarrscape-page.json`, which the
+  address can override) and starts everything.
 
 The headless checks in `tests/viewer/` exercise all of it in Chrome.

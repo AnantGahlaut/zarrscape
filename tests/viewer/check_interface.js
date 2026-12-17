@@ -14,9 +14,12 @@
 //   and the exaggeration changes, and goes when its map shows another layer or closes;
 // - the scale bar's length matches the ground in the middle of the view (also tilted, with the camera's pivot off
 //   the ground); the north arrow turns with the camera; the sun's direction moves the shaded side;
+// - a published folder (zs.publish) on a plain file server without byte ranges shows its store and layer from
+//   zarrscape-page.json, the address's own options still win, and it never asks for zarrscape's local-server
+//   connection;
 // - no console errors.
 // Run: node tests/viewer/check_interface.js   (ONLY=pickers,taps runs some parts: layers, bars, linked, pickers,
-// taps, pin, scale)
+// taps, pin, scale, published)
 import { finish, openPage, PAGE_HELPERS, startChrome, startServers } from "./helpers.js";
 
 const problems = [];
@@ -66,7 +69,7 @@ async function inPage(chrome, url, body, { size = null } = {}) {
   try {
     if (size) await page.send("Emulation.setDeviceMetricsOverride", { width: size[0], height: size[1], deviceScaleFactor: 1, mobile: false });
     const result = await page.run(`async () => { ${IN_PAGE} ${body} }`);
-    return { result, errors: page.errors };
+    return { result, errors: page.errors, missing: page.missing };
   } finally {
     page.close();
   }
@@ -353,6 +356,31 @@ async function checkScaleArrowAndSun(chrome, site) {
   noErrors("scale, arrow and sun", errors);
 }
 
+async function checkPublished(chrome, published) {
+  const shown = `
+    await settle();
+    return {
+      title: document.title,
+      store: engine.reader.url,
+      choice: engine.maps[0].choice,
+      covered: coverage((await picture(engine)).data),
+      asked: performance.getEntriesByType("resource").map((entry) => new URL(entry.name).pathname),
+    };`;
+  let { result, errors, missing } = await inPage(chrome, published, shown);
+  console.log(`published folder: "${result.title}", ${result.choice}, ${Math.round(result.covered * 100)} % covered, ${result.asked.length} files asked for`);
+  expect(result.store === `${published}small.zarr/`, `the published page opened ${result.store}`);
+  expect(result.choice === "snow", `the published page shows ${result.choice}, not the snow its page file names`);
+  expect(result.title.startsWith("Viewer check"), `the published page's title is ${result.title}`);
+  expect(result.covered > 0.05, `the published page drew ${Math.round(result.covered * 100)} % of the picture`);
+  expect(!result.asked.some((path) => path.includes("_zarrscape")), "the published page asked for the local server's connection");
+  const notShards = missing.filter((url) => !/\/c\/(\d+\/)+\d+(\?|$)/.test(url));
+  expect(notShards.length === 0, `the published page missed files that aren't shards: ${notShards.slice(0, 3).join(" | ")}`);
+  noErrors("published folder", errors);
+  ({ result, errors } = await inPage(chrome, `${published}?layer=counts`, shown));
+  expect(result.choice === "counts", `an address's own layer= shows ${result.choice}, not counts`);
+  noErrors("published folder with its own layer", errors);
+}
+
 async function main() {
   const servers = await startServers(["--synthetic"]);
   const chrome = await startChrome();
@@ -366,6 +394,7 @@ async function main() {
     ["taps", () => checkTaps(chrome, site, servers.readouts)],
     ["pin", () => checkPinnedValue(chrome, site)],
     ["scale", () => checkScaleArrowAndSun(chrome, site)],
+    ["published", () => checkPublished(chrome, servers.views.published)],
   ];
   try {
     for (const [name, check] of parts) {

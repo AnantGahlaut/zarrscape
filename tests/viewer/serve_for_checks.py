@@ -1,22 +1,26 @@
 """Serve what the viewer checks need, and say what the tiles should hold (run by the check_*.js scripts).
 
 Starts the giant test scene and a small store (terrain, a layer with explicit levels, a band layer), and the viewer
-for each; with ``--synthetic`` also the synthetic example site; with ``--pictures`` the stores whose pictures
-check_pictures.js knows exactly (a tilted plane, a flat map); with ``--store PATH`` a store of one's own, with its
-finest layer and a place near its middle where that layer has data (for check_engine.js's camera path). Prints one
-line of JSON (the addresses and, for a few tiles, what Python reads there), then serves until its input closes: when
-the check ends, however it ends (even killed), its end of the pipe closes. The check also tells it, line by line, the
-processes it started ("watch <pid>", "unwatch <pid>"); those still watched are ended then too, so no browser is left
-running after a check.
+for each, and the small store published (zs.publish) on a plain file server that ignores byte ranges; with
+``--synthetic`` also the synthetic example site; with ``--pictures`` the stores whose pictures check_pictures.js
+knows exactly (a tilted plane, a flat map); with ``--store PATH`` a store of one's own, with its finest layer and a
+place near its middle where that layer has data (for check_engine.js's camera path). Prints one line of JSON (the
+addresses and, for a few tiles, what Python reads there), then serves until its input closes: when the check ends,
+however it ends (even killed), its end of the pipe closes. The check also tells it, line by line, the processes it
+started ("watch <pid>", "unwatch <pid>"); those still watched are ended then too, so no browser is left running
+after a check.
 """
 
 import contextlib
+import http.server
 import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -205,6 +209,21 @@ def end_processes(pids):
                 os.killpg(pid, signal.SIGKILL)  # the browser was started as its own process group
 
 
+class QuietFiles(http.server.SimpleHTTPRequestHandler):
+    """Python's plain file server, as a simple static host: whole files only (no byte ranges), nothing logged."""
+
+    def log_message(self, *arguments):
+        pass
+
+
+def published_server(store, folder):
+    """Publish a store (showing its "snow" layer) and serve the folder as a simple static host; the server."""
+    page = zs.publish(store, Path(folder) / "published", layer="snow")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(page)))
+    threading.Thread(target=server.serve_forever, name="published", daemon=True).start()
+    return server
+
+
 def given_store_plan(store):
     """A store's finest one-band layer on top of the base (the base itself when there is none) and the place with data
     nearest its middle, as metres east and south of the base's north-west corner (the viewer's coordinates)."""
@@ -253,6 +272,7 @@ def main():
         viewers["flat_map"] = zs.serve(flat_map_store(folder))
         viewers["edge"] = zs.serve(edge_store(folder))
         viewers["hills"] = zs.serve(hills_store(folder))
+    published = published_server(store, folder)
     with zs.serve(store) as served:
         viewers["store"] = served
         layers = {layer["key"]: layer for layer in store.layers}
@@ -298,6 +318,7 @@ def main():
             },
         }
         views = {name: viewer.view_url for name, viewer in viewers.items()}
+        views["published"] = f"http://127.0.0.1:{published.server_address[1]}/"
         line = json.dumps(
             {
                 "giant": giant.url,
@@ -315,6 +336,8 @@ def main():
         if name != "store":
             viewer.close()
     giant.close()
+    published.shutdown()
+    published.server_close()
     end_processes(watched)
 
 

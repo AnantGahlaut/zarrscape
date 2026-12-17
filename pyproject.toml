@@ -75,6 +75,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D"]          # test functions are named for what they check; no docstrings needed
+"src/zarrscape/cli.py" = ["T201"]  # the command line's output is printed
 
 [tool.ruff.lint.pydocstyle]
 convention = "numpy"
