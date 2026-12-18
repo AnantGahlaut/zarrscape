@@ -173,7 +173,7 @@ def _add_view_options(parser: argparse.ArgumentParser) -> None:
         "--menu",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="each map's layer name and drop-down (default: shown when there is more than one layer)",
+        help="each map's layer name and drop-down (default: shown)",
     )
     for name, what in (
         ("legend", "colour bar"),

@@ -126,3 +126,101 @@ def test_a_band_layer_decodes_with_its_per_band_steps_as_the_format_docs_say(sto
         expected = store.read("image", band=name)
         assert np.array_equal(np.isnan(decoded), np.isnan(expected))
         assert np.allclose(decoded, expected, rtol=1e-6, atol=1e-6, equal_nan=True)  # xarray's codes are float32
+
+
+# ---------------------------------------------------------------- the docs site's pages
+
+
+def write_bands(path, bands):
+    profile = {
+        "driver": "GTiff",
+        "height": bands[0].shape[0],
+        "width": bands[0].shape[1],
+        "count": len(bands),
+        "dtype": "float32",
+        "crs": "EPSG:32611",
+        "transform": from_origin(600000.0, 5000000.0, 10.0, 10.0),
+    }
+    with rasterio.open(path, "w", **profile) as file:
+        for number, band in enumerate(bands, start=1):
+            file.write(band.astype("float32"), number)
+
+
+def write_classes(path, codes):
+    profile = {
+        "driver": "GTiff",
+        "height": codes.shape[0],
+        "width": codes.shape[1],
+        "count": 1,
+        "dtype": "uint8",
+        "crs": "EPSG:32611",
+        "transform": from_origin(600000.0, 5000000.0, 10.0, 10.0),
+        "nodata": 0,
+    }
+    with rasterio.open(path, "w", **profile) as file:
+        file.write(codes, 1)
+
+
+@pytest.fixture
+def site_files(tmp_path, monkeypatch):
+    """The files the pages' examples read (a 5.2 x 3 km site in UTM 11N at 10 m), in the current folder."""
+    heights = terrain()
+    snow = np.where(heights > 2050, (heights - 2000) / 200, -9999.0)
+    write_geotiff(tmp_path / "dem.tif", heights)
+    write_geotiff(tmp_path / "snow_depth.tif", snow)
+    write_geotiff(tmp_path / "snow_depth_feb.tif", np.where(snow > 0, snow * 0.7, -9999.0))
+    write_geotiff(tmp_path / "model.tif", np.where(snow > 0, snow * 0.9, -9999.0))
+    write_classes(tmp_path / "landcover.tif", (1 + (np.round(heights / 100) % 3)).astype("uint8"))
+    shade = (heights - heights.min()) / np.ptp(heights)
+    write_bands(tmp_path / "image.tif", [shade, 1 - shade, np.full(shade.shape, 0.4), shade * 0.8])
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("page", "layers"),
+    [
+        ("docs/index.md", None),
+        ("docs/getting-started.md", None),
+        ("docs/guide/building.md", None),
+        ("docs/guide/layers.md", []),
+        ("docs/guide/viewing.md", ["snow", "landcover"]),
+        ("docs/guide/publishing.md", ["snow"]),
+        ("docs/guide/large-stores.md", []),
+    ],
+)
+def test_every_example_on_the_docs_pages_runs(page, layers, site_files, monkeypatch):
+    shown = []
+    monkeypatch.setattr(zarrscape, "view", lambda store, **options: shown.append(options))
+    namespace = {"zs": zarrscape}
+    if layers is not None:
+        # pages that start from a store: the base, and the layers they use
+        store = Store.create("site.zarr", "dem.tif", title="My site")
+        if "snow" in layers:
+            store.add_layer("snow", "snow_depth.tif", date="2021-03-15", units="m")
+        if "landcover" in layers:
+            store.add_layer("landcover", "landcover.tif", kind="categorical")
+        namespace["store"] = store
+    blocks = python_blocks(page)
+    assert blocks, f"{page} has no examples"
+    for block in blocks:
+        exec(block, namespace)
+    store = namespace["store"]
+    assert store.validate() == []
+    if page == "docs/guide/viewing.md":
+        assert shown == [
+            {},
+            {"layer": "snow@2021-03-15", "shading": "sun", "sun": (225, 30)},
+            {"layers": ["snow@2021-03-15", "landcover"]},
+        ]
+
+
+def test_every_command_on_the_command_line_page_parses():
+    from zarrscape.cli import build_parser
+
+    text = (ROOT / "docs/guide/command-line.md").read_text(encoding="utf-8")
+    commands = [line.split("#")[0].split() for line in text.splitlines() if line.startswith("zarrscape ")]
+    assert len(commands) >= 4
+    for words in commands:
+        arguments = build_parser().parse_args(words[1:])
+        assert callable(arguments.run)

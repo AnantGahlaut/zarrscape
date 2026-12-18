@@ -29,3 +29,5 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The `zarrscape` command: `view`, `publish`, `demo`, `describe`, `validate`.
 - `zarrscape.examples`: a synthetic site (no download) and Banner Summit, Idaho, from public LiDAR and satellite
   images.
+- A documentation site: getting started, guides to building, layers, viewing, publishing, large stores and the
+  command line, the store format, and an API reference; every example in it runs as a test.

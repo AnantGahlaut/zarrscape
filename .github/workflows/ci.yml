@@ -29,6 +29,20 @@ jobs:
       - name: ruff format
         run: ruff format --check .
 
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[docs]"
+      - name: "build the docs site (strict: a broken link or reference fails)"
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: mkdocs build --strict
+
   types:
     runs-on: ubuntu-latest
     steps:

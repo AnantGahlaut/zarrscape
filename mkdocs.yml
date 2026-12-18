@@ -1,0 +1,86 @@
+site_name: zarrscape
+site_description: Stream gridded data onto 3D terrain from a tiled Zarr store, in an app window or on any static web host.
+site_url: https://anantgahlaut.github.io/zarrscape/
+repo_url: https://github.com/AnantGahlaut/zarrscape
+repo_name: AnantGahlaut/zarrscape
+edit_uri: edit/main/docs/
+copyright: MIT License
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - content.code.copy
+    - search.suggest
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue grey
+      accent: light blue
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue grey
+      accent: light blue
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: numpy
+            show_source: false
+            show_root_heading: true
+            show_root_full_path: false
+            show_signature_annotations: true
+            separate_signature: true
+            members_order: source
+            merge_init_into_class: true
+            filters: ["!^_"]
+            heading_level: 2
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Guides:
+      - Building a store: guide/building.md
+      - Layers: guide/layers.md
+      - Viewing: guide/viewing.md
+      - Publishing: guide/publishing.md
+      - Large stores: guide/large-stores.md
+      - Command line: guide/command-line.md
+  - The store format: format.md
+  - API reference:
+      - Store: reference/store.md
+      - Grid: reference/grid.md
+      - view and serve: reference/viewing.md
+      - publish: reference/publishing.md
+      - Examples: reference/examples.md
+  - Changelog: changelog.md

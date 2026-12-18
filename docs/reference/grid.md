@@ -1,0 +1,3 @@
+# Grid
+
+::: zarrscape.Grid
