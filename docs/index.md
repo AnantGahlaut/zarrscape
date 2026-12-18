@@ -5,7 +5,7 @@ zarrscape builds a tiled [Zarr v3](https://zarr.dev) store from your files, and 
 tiles in view, so even a very large site opens quickly and zooms down to its finest cells. It runs in an app window
 on your computer, in a Jupyter notebook, or from any static web host.
 
-<!-- A screenshot of the viewer goes here. -->
+<!-- The home page picture goes here: docs/images/home.png (a screenshot of the viewer). -->
 
 ```python
 import zarrscape as zs

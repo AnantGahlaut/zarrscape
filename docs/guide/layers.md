@@ -23,6 +23,11 @@ is stored. Every default can be changed per layer.
 | `categorical` | classes (whole numbers) | most common class | one colour per class | exact |
 | `bands` | several bands, e.g. a satellite image | mean | per band, RGB or an index | per band |
 
+<figure markdown="span">
+  ![Four kinds as linked maps: continuous (snow depth), difference (a model minus the snow), categorical (land cover) and bands (a true-colour image).](../images/kinds.png)
+  <figcaption>Four kinds as linked maps: continuous (snow depth), difference (a model minus the snow), categorical (land cover) and bands (a true-colour image).</figcaption>
+</figure>
+
 !!! note "Unwrapped phase"
     An unwrapped phase change can pass ±π: store it as a `difference`, not as `phase`, which would wrap it.
 

@@ -20,6 +20,11 @@ the snow and its error, land cover and a four-band satellite image. Then it open
 to zoom, tap the ground for a value, and click the layer name (top right) to choose another layer. Close the window
 when you're done; the demo cleans up after itself.
 
+<figure markdown="span">
+  ![The demo site: snow depth on 15 March 2021, draped on the terrain.](images/demo.png)
+  <figcaption>The demo site: snow depth on 15 March 2021, draped on the terrain.</figcaption>
+</figure>
+
 ## Your first store
 
 A store starts from a **base**: the map every other layer lines up with. A terrain base (an elevation model) becomes

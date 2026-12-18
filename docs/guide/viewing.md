@@ -35,6 +35,20 @@ Linked maps, for comparing a measurement with a model:
 zs.view(store, layers=["snow@2021-03-15", "landcover"])
 ```
 
+<figure markdown="span">
+  ![Linked maps: the snow and a model of it, on one camera.](../images/linked.png)
+  <figcaption>Linked maps: the snow and a model of it, on one camera.</figcaption>
+</figure>
+
+## Shading
+
+| Soft (the default) | Sun from the south-west, 25° high |
+| --- | --- |
+| ![Soft shading](../images/shading-soft.png) | ![Shading from the sun](../images/shading-sun.png) |
+
+`shading="strong"` deepens the shadows of the soft shading; `shading="flat"` shows the colours exactly, with no
+shading at all.
+
 ## In the viewer
 
 | | |
@@ -47,6 +61,11 @@ zs.view(store, layers=["snow@2021-03-15", "landcover"])
 | R | back to the whole site |
 | + / - | stretch the heights more or less |
 | F | full screen |
+
+<figure markdown="span">
+  ![A tapped cell: its exact value, latitude and longitude, pinned to its place on the ground.](../images/tap.png)
+  <figcaption>A tapped cell: its exact value, latitude and longitude, pinned to its place on the ground.</figcaption>
+</figure>
 
 The text at the bottom right of each map gives the cell size of the data; zoomed out, it also gives the coarser
 cells being drawn ("showing 40 m"). Zoomed in, every value is exact.

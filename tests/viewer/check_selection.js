@@ -4,6 +4,7 @@ import { Camera, project } from "../../src/zarrscape/viewer/camera.js";
 import { colourPlan } from "../../src/zarrscape/viewer/colours.js";
 import { Engine } from "../../src/zarrscape/viewer/engine.js";
 import { pythonText } from "../../src/zarrscape/viewer/format.js";
+import { StoreReader } from "../../src/zarrscape/viewer/store.js";
 import { TilePool } from "../../src/zarrscape/viewer/tilepool.js";
 import { chooseLevel, drawablePatches, makePatch, Patches, selectPatches, tilesCovering } from "../../src/zarrscape/viewer/tiles.js";
 
@@ -331,6 +332,28 @@ function tilesWanted(engine, chosen) {
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(tries === 3 && pool.mostFetches === 1, `a tile tried ${tries} times (2 failures) counts as ${pool.mostFetches} fetches, not 1`);
   pool.close();
+}
+
+// a layer named without its date is its latest date, as zarrscape.view chooses it
+{
+  const reader = new StoreReader("http://example.org/site.zarr");
+  reader.description = {
+    layers: [
+      { key: "base", name: "base", date: null },
+      { key: "snow@2021-03-15", name: "snow", date: "2021-03-15" },
+      { key: "snow@2021-01-15", name: "snow", date: "2021-01-15" },
+      { key: "snow@2021-02-15", name: "snow", date: "2021-02-15" },
+    ],
+  };
+  expect(reader.layer("snow").key === "snow@2021-03-15", `"snow" gave ${reader.layer("snow").key}, not its latest date`);
+  expect(reader.layer("snow@2021-01-15").key === "snow@2021-01-15", "a full key gives that date");
+  let unknown = null;
+  try {
+    reader.layer("snowfall");
+  } catch (error) {
+    unknown = error.message;
+  }
+  expect(unknown === "the store has no layer snowfall", `an unknown name: ${unknown}`);
 }
 
 // stored values are printed as Python (and numpy, for float32) prints them

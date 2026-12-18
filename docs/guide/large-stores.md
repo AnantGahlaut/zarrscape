@@ -47,3 +47,8 @@ The viewer draws about one data cell per screen pixel, from the store's coarser 
 store opens quickly. `zs.view(store, resolution=1.0)` forces a cell size instead; it warns when the
 whole store at that size needs more tiles than the graphics card holds (`tiles=`), since then only the nearest
 tiles get it.
+
+<figure markdown="span">
+  ![The package's 1,000 km test scene, zoomed to its 1 cm cells: the text at the bottom right gives the cell size.](../images/giant.png)
+  <figcaption>The package's 1,000 km test scene, zoomed to its 1 cm cells: the text at the bottom right gives the cell size.</figcaption>
+</figure>

@@ -144,8 +144,9 @@ export class Engine {
     const layer = this.reader.layer(key);
     const colour = colourPlan(layer, viewName, this.ground);
     if (colour.unknownRamp) console.warn(`zarrscape: unknown colour map ${colour.unknownRamp}; using viridis`);
-    // a band layer is always named with its view or band ("image" alone is its first view: "image:true colour")
-    const canonical = layer.bands ? `${key}:${colour.viewName}` : key;
+    // a map's choice is always the layer's full key ("snow" alone is its latest date: "snow@2021-03-15"), and a band
+    // layer's is named with its view or band ("image" alone is its first view: "image:true colour")
+    const canonical = layer.bands ? `${layer.key}:${colour.viewName}` : layer.key;
     return { layer, colour, choice: canonical, chosen: [], drawn: [], viewProjection: null };
   }
 

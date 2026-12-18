@@ -5,6 +5,8 @@ repo_url: https://github.com/AnantGahlaut/zarrscape
 repo_name: AnantGahlaut/zarrscape
 edit_uri: edit/main/docs/
 copyright: MIT License
+exclude_docs: |
+  images/make_images.js
 
 theme:
   name: material

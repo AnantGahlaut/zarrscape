@@ -50,9 +50,11 @@ export class StoreReader {
     return this.description;
   }
 
-  /** The layer with this key. */
+  /** The layer with this key ("name" or "name@YYYY-MM-DD"), or by its name alone: its latest date (as zarrscape.view). */
   layer(key) {
-    const found = this.description.layers.find((layer) => layer.key === key);
+    const layers = this.description.layers;
+    const found = layers.find((layer) => layer.key === key) ??
+      layers.filter((layer) => layer.name === key).sort((a, b) => (a.date ?? "").localeCompare(b.date ?? "")).at(-1);
     if (!found) {
       throw new Error(`the store has no layer ${key}`);
     }
