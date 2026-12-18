@@ -5,7 +5,7 @@ app window on your computer or on any static web host. zarrscape builds a tiled
 [Zarr v3](https://zarr.dev) store from your files, and its browser viewer fetches only the tiles in view, so even a
 very large site opens quickly and zooms down to its finest cells.
 
-<!-- A screenshot of the viewer goes here. -->
+![Banner Summit, Idaho: airborne LiDAR snow depth on 15 March 2021, draped on the 3 m LiDAR terrain.](https://raw.githubusercontent.com/AnantGahlaut/zarrscape/main/docs/images/home.png)
 
 - **Build** a store from GeoTIFF, COG, NetCDF or any file GDAL reads, an xarray `DataArray`, a Zarr array or a NumPy
   array. Every layer is mapped onto one base grid and stored as a pyramid of levels; builds run in parallel, in

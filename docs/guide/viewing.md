@@ -36,8 +36,8 @@ zs.view(store, layers=["snow@2021-03-15", "landcover"])
 ```
 
 <figure markdown="span">
-  ![Linked maps: the snow and a model of it, on one camera.](../images/linked.png)
-  <figcaption>Linked maps: the snow and a model of it, on one camera.</figcaption>
+  ![Linked maps of Banner Summit: LiDAR snow depth and the NAIP aerial image, on one camera.](../images/linked.png)
+  <figcaption>Linked maps of Banner Summit, Idaho: LiDAR snow depth on 15 March 2021 (left) and the NAIP aerial image of September 2021 (right), on one camera. The deep drifts lie on the ridge's lee side, and the plowed road shows in both.</figcaption>
 </figure>
 
 ## Shading

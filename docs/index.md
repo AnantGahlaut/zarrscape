@@ -5,7 +5,10 @@ zarrscape builds a tiled [Zarr v3](https://zarr.dev) store from your files, and 
 tiles in view, so even a very large site opens quickly and zooms down to its finest cells. It runs in an app window
 on your computer, in a Jupyter notebook, or from any static web host.
 
-<!-- The home page picture goes here: docs/images/home.png (a screenshot of the viewer). -->
+<figure markdown="span">
+  ![Banner Summit, Idaho: airborne LiDAR snow depth on 15 March 2021, draped on the 3 m LiDAR terrain.](images/home.png)
+  <figcaption>Banner Summit, Idaho: airborne LiDAR snow depth on 15 March 2021, draped on the 3 m LiDAR terrain.</figcaption>
+</figure>
 
 ```python
 import zarrscape as zs
