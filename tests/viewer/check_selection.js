@@ -334,6 +334,32 @@ function tilesWanted(engine, chosen) {
   pool.close();
 }
 
+// a tap sees the ground only where the ray comes down onto it: a ray that passes under the data's edge (where nothing
+// is drawn) and runs on beneath the surface sees no ground, though the ground is above it there
+{
+  const block = (east) => (east >= 100 && east <= 200 ? 50 : null); // ground 50 m high from 100 to 200 m east
+  const ray = (eye, direction) => {
+    const length = Math.hypot(...direction);
+    const stub = {
+      extent: [300, 300],
+      camera: {
+        eye: () => eye,
+        distance: 100,
+        target: [150, 0, 150],
+        pointOnPlane: () => [0, 0, 0],
+      },
+      viewRay: () => ({ direction: direction.map((part) => part / length), map: 0 }),
+      groundY: (east) => block(east),
+    };
+    return Engine.prototype.pick.call(stub, 0, 0);
+  };
+  const beneath = ray([0, 20, 150], [1, 0, 0]); // level, 20 m up: under the block's edge
+  expect(beneath && !beneath.onGround, `a ray under the data's edge counted as ground at ${JSON.stringify(beneath?.point)}`);
+  const above = ray([0, 120, 150], [1, -0.4, 0]); // down onto the block from above: meets it at 175 m east
+  expect(above?.onGround && Math.abs(above.point[0] - 175) < 0.01 && Math.abs(above.point[1] - 50) < 0.01,
+    `a ray onto the ground from above: ${JSON.stringify(above)}`);
+}
+
 // a layer named without its date is its latest date, as zarrscape.view chooses it
 {
   const reader = new StoreReader("http://example.org/site.zarr");

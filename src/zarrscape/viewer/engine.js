@@ -642,17 +642,33 @@ export class Engine {
     const { direction, map } = ray;
     const eye = this.camera.eye();
     const reach = this.camera.distance * 50 + Math.max(...this.extent);
-    const under = (along) => {
+    const groundAlong = (along) => {
       const point = add(eye, scale(direction, along));
-      const ground = this.groundY(point[0], point[2]);
-      return ground !== null && point[1] <= ground;
+      return this.groundY(point[0], point[2]);
+    };
+    const under = (along) => {
+      const ground = groundAlong(along);
+      return ground !== null && eye[1] + direction[1] * along <= ground;
     };
     let step = this.camera.distance / 200;
     let before = 0;
     for (let along = step; along < reach; along += step) {
       if (under(along)) {
-        // halve the gap to the surface a few times
         let low = before;
+        if (groundAlong(before) === null) {
+          // the ray came from beyond the data: find where it enters. Entering below the surface, it passed under the
+          // data's edge, where nothing is drawn (no walls there): it sees no ground
+          let outside = before;
+          let inside = along;
+          for (let round = 0; round < 24; round++) {
+            const middle = (outside + inside) / 2;
+            if (groundAlong(middle) === null) outside = middle;
+            else inside = middle;
+          }
+          if (under(inside)) break;
+          low = inside;
+        }
+        // halve the gap to the surface a few times
         let high = along;
         for (let round = 0; round < 24; round++) {
           const middle = (low + high) / 2;
