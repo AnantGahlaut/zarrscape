@@ -412,7 +412,7 @@ def test_a_forced_resolution_warns_when_the_store_needs_more_tiles_than_the_view
         server.close()
     assert urllib.parse.parse_qs(urllib.parse.urlsplit(tabs[-1]).query)["tiles"] == ["128"]
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # the default 512 holds it: no warning
+        warnings.simplefilter("error")  # the default pool (2048 tiles) holds it: no warning
         view(store.path, window="tab", block=False, layer="image:true colour", resolution=1.0).close()
     for wrong in (10, 5000, 1.5, True):
         with pytest.raises(ValueError, match="tiles must be a whole number from 64 to 2048"):

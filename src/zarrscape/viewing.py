@@ -42,7 +42,7 @@ START_TIMEOUT = 30.0  # seconds a browser that has already ended gets for its pa
 PROFILE_LOCK = "zarrscape-window.lock"  # held by zarrscape while a window uses the profile
 SHADINGS = ("soft", "strong", "flat", "sun")
 MAX_MAPS = 4  # linked maps at once
-TILES = 512  # tiles the viewer holds on the GPU by default (each 256 x 256 int16: 128 KiB)
+TILES = 2048  # tiles the viewer holds on the GPU by default, if the GPU allows (each 256 x 256 int16: 128 KiB)
 TILES_RANGE = (64, 2048)  # what tiles= may be (WebGL2 guarantees fewer; the viewer uses what the GPU allows)
 TILE_BYTES = 256 * 256 * 2
 # app-mode browsers, best first: Windows (under Program Files or the user's local programs), macOS (.app bundles),
@@ -123,13 +123,13 @@ def view(
         A forced cell size in metres. The nearest tiles get it first, as many as the viewer holds (``tiles``); the
         rest are coarser. A warning says how many tiles the whole store needs at that size when it's more.
     detail : float, optional
-        How fine the drawn cells are next to the screen's pixels: 1 (the default) draws about one data cell per pixel,
-        using the store's coarser levels when zoomed out (a screen can't show more); 2 draws them twice as fine
-        (sharper, more tiles); 0.5 half as fine (lighter on a slow computer). Zoomed in, every value is exact either
-        way; ``resolution`` forces one cell size instead.
+        How fine the drawn cells are next to the screen: 1 (the default) draws about one data cell per screen point
+        (CSS pixel; on a 2x screen a cell spans about 2 x 2 device pixels), using the store's coarser levels when
+        zoomed out; 2 draws them twice as fine (sharper, more tiles); 0.5 half as fine (lighter on a slow computer).
+        Zoomed in, every value is exact either way; ``resolution`` forces one cell size instead.
     tiles : int, optional
-        How many tiles the viewer holds on the GPU, 64 to 2048 (default 512, 64 MiB; each tile takes 128 KiB). More
-        lets a forced ``resolution`` reach further; the viewer uses at most what the GPU allows.
+        How many tiles the viewer holds on the GPU, 64 to 2048 (default 2048, 256 MiB; each tile takes 128 KiB);
+        fewer when the GPU allows fewer. More tiles keep more of a large view sharp.
     menu : bool, optional
         Show each map's layer name at its top-right (default: shown); a click opens a drop-down to show another layer
         there, add one as a linked map (up to 4) or close the map. False hides them (each map's text then names its

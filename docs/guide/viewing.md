@@ -24,9 +24,9 @@ zs.view(store, layer="snow@2021-03-15", shading="sun", sun=(225, 30))
 | `shading` | `"soft"` (default), `"strong"`, `"flat"` (the colours exactly) or `"sun"` (light from `sun`). |
 | `sun`, `light` | The sun's direction and height in degrees, e.g. `(225, 30)`, and its strength, 0 to 1. |
 | `exaggeration` | How much heights are stretched; default: more for flatter sites. |
-| `detail` | Cells per screen pixel: 1 (default), 2 (sharper, more tiles), 0.5 (lighter on a slow computer). |
+| `detail` | Cells per screen point: 1 (default; on a 2× screen a cell spans about 2 × 2 device pixels), 2 (sharper, more tiles), 0.5 (lighter on a slow computer). |
 | `resolution` | Force one cell size in metres (the nearest tiles get it first). |
-| `tiles` | How many tiles the graphics card holds, 64 to 2048 (default 512). |
+| `tiles` | How many tiles the graphics card holds, 64 to 2048 (default 2048, 256 MB, fewer if the card holds fewer). |
 | `menu`, `legend`, `info`, `scale`, `north` | Show or hide each map's layer name and menu, colour bar, text, the scale bar, the north arrow. |
 
 Linked maps, for comparing a measurement with a model:

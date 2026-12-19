@@ -4,25 +4,23 @@
 import { rampBytes } from "./ramps.js";
 import { FRAGMENT_SHADER, GRID, MAX_CLASSES, VERTEX_SHADER } from "./shaders.js";
 
+// the tiles the pool holds unless told otherwise: 256 MiB of 256 x 256 int16 tiles (fewer if the GPU allows fewer)
+export const POOL_TILES = 2048;
+const LEAST_POOL_TILES = 64; // a GPU short of memory gets a pool halved down to this
+
 /** The GPU side: programs, the patch mesh, the tile pool and the colour ramp. */
 export class Renderer {
   /**
    * @param {WebGL2RenderingContext} gl
-   * @param {number} slots how many tiles the pool holds (at most what the GPU allows)
+   * @param {number} slots how many tiles the pool holds (at most what the GPU allows, in layers and in memory)
    */
-  constructor(gl, slots = 512) {
+  constructor(gl, slots = POOL_TILES) {
     this.gl = gl;
-    this.slots = Math.min(slots, gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS));
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     this.terrain = program(gl, VERTEX_SHADER, FRAGMENT_SHADER);
     this.uniforms = uniformLocations(gl, this.terrain);
     this.mesh = gridMesh(gl, GRID);
-    // the tile pool: one array texture of 256 x 256 16-bit integer tiles
-    this.tiles = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.tiles);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R16I, 256, 256, this.slots);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    [this.tiles, this.slots] = tilePool(gl, Math.min(slots, gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS)));
     this.ramps = new Map(); // ramp name -> texture
     this.setRamp("viridis");
   }
@@ -137,6 +135,24 @@ export class Renderer {
     gl.uniform2f(u.uColourCorner, patch.colour.corner[0], patch.colour.corner[1]);
     gl.uniform1f(u.uColourCell, patch.colour.cell);
     gl.drawElements(gl.TRIANGLES, this.mesh.count, gl.UNSIGNED_INT, 0);
+  }
+}
+
+/**
+ * The tile pool: one array texture of 256 x 256 16-bit integer tiles, as many as asked for, halved while the GPU
+ * runs out of memory for it; the texture and its size in tiles.
+ */
+function tilePool(gl, slots) {
+  for (let size = slots; ; size = Math.max(LEAST_POOL_TILES, Math.floor(size / 2))) {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R16I, 256, 256, size);
+    if (gl.getError() !== gl.OUT_OF_MEMORY || size <= LEAST_POOL_TILES) {
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      return [texture, size];
+    }
+    gl.deleteTexture(texture);
   }
 }
 

@@ -1,7 +1,7 @@
 // The viewer page: read the options from the address, open the store, draw, and let the camera move.
 // Options (all optional except store): store; layer (once per linked map, up to 4); shading (soft, strong, flat,
 // sun); sun ("direction,height" in degrees); light (0 to 1); exaggeration (a number); resolution (a forced cell
-// size, metres); detail (1: about one data cell per pixel; 2 finer, 0.5 coarser); tiles (how many the GPU holds);
+// size, metres); detail (1: about one data cell per screen point; 2 finer, 0.5 coarser); tiles (how many the GPU holds);
 // menu (0 hides each map's layer name and drop-down); legend, info, scale, north (0 hides them); stats (1 shows
 // frame times); checks (1 keeps the drawn picture readable, for the headless checks).
 // A published folder (zarrscape.publish) has no store in its address: zarrscape-page.json next to this page gives the
@@ -92,7 +92,7 @@ function readOptions(query) {
     light: number("light"),
     exaggeration: number("exaggeration") ?? "auto",
     resolution: number("resolution"),
-    pixelsPerCell: number("detail") > 0 ? 1 / number("detail") : 1, // detail 2: cells half a pixel wide
+    pixelsPerCell: number("detail") > 0 ? 1 / number("detail") : 1, // detail 2: cells half a screen point wide
     pool: number("tiles"),
     menu: query.has("menu") ? query.get("menu") === "1" : null,
     legend: shown("legend"),

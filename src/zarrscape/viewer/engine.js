@@ -5,7 +5,7 @@
 import { add, Camera, project, scale } from "./camera.js";
 import { colourPlan } from "./colours.js";
 import { GroundCache } from "./ground.js";
-import { Renderer } from "./render.js";
+import { POOL_TILES, Renderer } from "./render.js";
 import { SHADING } from "./shaders.js";
 import { StoreReader, TILE_SIZE } from "./store.js";
 import { TilePool } from "./tilepool.js";
@@ -39,7 +39,7 @@ export class Engine {
     const gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: Boolean(options.checks) });
     if (!gl) throw new Error("this browser has no WebGL2");
     this.gl = gl;
-    this.renderer = new Renderer(gl, options.pool || 512);
+    this.renderer = new Renderer(gl, options.pool || POOL_TILES);
     this.reader = new StoreReader(options.store);
     this.camera = new Camera();
     this.tiles = new TilePool({
@@ -56,6 +56,7 @@ export class Engine {
     this.maps = [];
     this.lastMap = 0; // the map last touched (the layer drop-down's key opens its menu)
     this.frame = 0;
+    this.drawRatio = 1; // drawing-buffer pixels per screen point (set as the canvas is sized)
     this.dirty = true; // draw at the next chance: the camera, the maps or the canvas changed
     this.tilesChanged = false; // tiles arrived: draw soon (see ARRIVAL_FRAME_SPACING)
     this.lastFrameAt = -Infinity;
@@ -147,7 +148,7 @@ export class Engine {
     // a map's choice is always the layer's full key ("snow" alone is its latest date: "snow@2021-03-15"), and a band
     // layer's is named with its view or band ("image" alone is its first view: "image:true colour")
     const canonical = layer.bands ? `${layer.key}:${colour.viewName}` : layer.key;
-    return { layer, colour, choice: canonical, chosen: [], drawn: [], viewProjection: null };
+    return { layer, colour, choice: canonical, chosen: [], splits: new Set(), drawn: [], viewProjection: null };
   }
 
   /** The sources of a map's tiles: the ground (unless the map is flat), then each band its colours use. */
@@ -232,6 +233,7 @@ export class Engine {
     const moving = performance.now() - this.lastMoved < SHARPEN_AFTER_MS;
     const pixelRatio = window.devicePixelRatio || 1;
     const ratio = moving ? Math.min(pixelRatio, MOVING_PIXEL_RATIO) : pixelRatio;
+    this.drawRatio = ratio; // drawing-buffer pixels per screen point now
     const width = Math.max(1, Math.round(this.canvas.clientWidth * ratio));
     const height = Math.max(1, Math.round(this.canvas.clientHeight * ratio));
     if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -248,18 +250,24 @@ export class Engine {
     let deepestChosen = 0;
     this.maps.forEach((map, index) => {
       const [, , width, height] = this.rectangles[index];
-      map.chosen = selectPatches({
+      // detail is chosen per screen point (CSS pixel), not per drawing-buffer pixel: the same while the camera moves
+      // (a smaller buffer is drawn then) as when it stops, and on a 2x screen a data cell spans about 2 x 2 device
+      // pixels (a quarter of the tiles; the detail option asks for finer)
+      const { chosen, split } = selectPatches({
         patches: this.patches,
         camera: this.camera,
         aspect: width / height,
-        heightPixels: height,
+        heightPixels: height / this.drawRatio,
         heightRange: this.selectionHeights,
         pixelsPerCell: this.options.pixelsPerCell || 1.0,
         forcedCell: this.options.resolution > 0 ? this.options.resolution : null,
         drawable: (patch) => this.drawable(map, patch),
         cost: (patch) => this.cost(map, patch),
         budget: this.budget,
+        heldSplits: map.splits,
       });
+      map.chosen = chosen;
+      map.splits = split; // the next view keeps these split a while (see selectPatches)
       for (const patch of map.chosen) {
         const priority = patch.distance / this.patches.size(patch.depth);
         // a patch whose colours would need more than 2 x 2 tiles (a layer whose levels stop early, seen from far

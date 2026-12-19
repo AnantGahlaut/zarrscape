@@ -167,8 +167,8 @@ def _add_view_options(parser: argparse.ArgumentParser) -> None:
     shown.add_argument("--light", type=float, help="the sun's strength, 0 to 1")
     shown.add_argument("--exaggeration", type=float, help="how much heights are stretched")
     shown.add_argument("--resolution", type=float, metavar="METRES", help="a forced cell size")
-    shown.add_argument("--detail", type=float, help="cells per pixel: 1 (default), 2 finer, 0.5 coarser")
-    shown.add_argument("--tiles", type=int, help="how many tiles the graphics card holds (default 512)")
+    shown.add_argument("--detail", type=float, help="cells per screen point: 1 (default), 2 finer, 0.5 coarser")
+    shown.add_argument("--tiles", type=int, help="how many tiles the graphics card holds (default 2048)")
     shown.add_argument(
         "--menu",
         action=argparse.BooleanOptionalAction,

@@ -63,7 +63,7 @@ for (const scene of [
 
 const camera = new Camera();
 camera.frame(1e6, 1e6, 0);
-const whole = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-500, 500] });
+const whole = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-500, 500] }).chosen;
 expect(whole.length > 0 && whole.length <= 300, `the whole scene: ${whole.length} patches`);
 expect(Math.max(...whole.map((patch) => patch.depth)) <= 6, "the whole scene is drawn coarse");
 
@@ -72,7 +72,7 @@ const siteCamera = new Camera();
 siteCamera.target = [500_000, 0, 500_000];
 siteCamera.distance = 20_000;
 siteCamera.pitch = 0.6;
-const forced = selectPatches({ patches: giant, camera: siteCamera, aspect: 1.5, heightPixels: 800, heightRange: [-500, 500], forcedCell: 1.0, budget: 200 });
+const forced = selectPatches({ patches: giant, camera: siteCamera, aspect: 1.5, heightPixels: 800, heightRange: [-500, 500], forcedCell: 1.0, budget: 200 }).chosen;
 const forcedDepth = 13; // the first depth whose cells are 1 m or finer (0.64 m)
 const nearest = forced.reduce((best, patch) => (patch.distance < best.distance ? patch : best));
 expect(forced.length <= 200, `forced: the budget holds (${forced.length} patches)`);
@@ -84,7 +84,7 @@ expect(Math.max(...forced.map((patch) => patch.depth)) === forcedDepth, "forced:
 camera.target = [999_999.5, 0, 999_999.5];
 camera.distance = 1;
 camera.pitch = 1.4;
-const close = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-0.5, 0.5] });
+const close = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-0.5, 0.5] }).chosen;
 const deepest = Math.max(...close.map((patch) => patch.depth));
 expect(deepest === 19, `1 m above the ground, the finest patches are drawn (deepest ${deepest})`);
 expect(close.length <= 300, `close up: ${close.length} patches, within the budget`);
@@ -93,8 +93,44 @@ const farthest = Math.max(...close.map((patch) => Math.hypot(...[0, 1].map((axis
 expect(farthest < 50, `close up, a chosen patch starts ${farthest.toFixed(0)} m from the camera's target`);
 
 // with a small budget the blurriest patches are split first, and the budget holds
-const few = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-0.5, 0.5], budget: 40 });
+const few = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-0.5, 0.5], budget: 40 }).chosen;
 expect(few.length <= 40, `a budget of 40 patches holds (${few.length})`);
+
+// hysteresis: backing away a little keeps the patches split in the last view; further out they are let go
+{
+  const view = (distance, heldSplits) => {
+    camera.target = [500_000, 0, 500_000];
+    camera.distance = distance;
+    camera.pitch = 1.2;
+    return selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-500, 500], budget: 100_000, heldSplits });
+  };
+  const keys = (selection) => selection.chosen.map((patch) => patch.key).sort().join(" ");
+  const near = view(5000);
+  expect(keys(view(5000, near.split)) === keys(near), "hysteresis: the same view chooses the same patches again");
+  // (a wider view brings in new patches at its edges, so it is the splits that are compared)
+  const kept = (selection) => [...near.split].filter((key) => selection.split.has(key)).length;
+  const backed = view(6500, near.split);
+  const backedFresh = view(6500);
+  expect(kept(backed) === near.split.size && kept(backedFresh) < near.split.size,
+    `hysteresis: 1.3 x further, ${kept(backed)} of ${near.split.size} splits kept (a fresh view: ${kept(backedFresh)})`);
+  const far = view(12_500, near.split);
+  expect(kept(far) < kept(backed), `hysteresis: 2.5 x further, held splits are let go (${kept(far)} of ${near.split.size} kept)`);
+}
+
+// with too small a budget, a tilted view spends it on the ground near the camera, not on slivers near the horizon:
+// the patches covering the most of the picture end up sharper than the far ones
+{
+  camera.target = [500_000, 0, 500_000];
+  camera.distance = 3000;
+  camera.pitch = 0.3;
+  const { chosen } = selectPatches({ patches: giant, camera, aspect: 1.5, heightPixels: 800, heightRange: [-500, 500], budget: 60 });
+  const byDistance = [...chosen].sort((a, b) => a.distance - b.distance);
+  const third = Math.max(1, Math.floor(byDistance.length / 3));
+  const median = (patches) => patches.map((patch) => patch.error).sort((a, b) => a - b)[Math.floor(patches.length / 2)];
+  const nearBlur = median(byDistance.slice(0, third));
+  const farBlur = median(byDistance.slice(-third));
+  expect(nearBlur * 2 < farBlur, `tilted, short budget: the near third's blur ${nearBlur.toFixed(2)} isn't well under the far third's ${farBlur.toFixed(2)} (points per cell)`);
+}
 
 // ---- precision: two neighbouring 1 cm cells at the far corner stay apart on screen
 camera.target = [999_990, 0, 999_990];
@@ -211,7 +247,7 @@ function choose(engine, camera) {
     drawable: (patch) => engine.drawable(map, patch),
     cost: (patch) => engine.cost(map, patch),
     budget: engine.budget,
-  });
+  }).chosen;
 }
 function tilesWanted(engine, chosen) {
   const keys = new Set();
@@ -251,6 +287,25 @@ function tilesWanted(engine, chosen) {
   const took = performance.now() - started;
   expect(took < 50, `fine layer in a 100 km base: choosing took ${took.toFixed(0)} ms`);
   expect(chosen.length < 400, `fine layer in a 100 km base: ${chosen.length} patches for the whole view`);
+}
+
+// detail is chosen per screen point: the same patches whether the canvas is drawn at 2x (still) or 1.25x (moving)
+{
+  const shape = [20000, 20000];
+  const engine = engineFor({ baseCell: 1, baseShape: shape, colourLayer: { key: "snow", levels: halvings(shape, 1) } });
+  engine.selectionHeights = [0, 500];
+  engine.camera.target = [10_000, 0, 10_000];
+  engine.camera.distance = 2000;
+  engine.camera.pitch = 0.6;
+  const keysAt = (ratio) => {
+    engine.maps[0].splits = new Set();
+    engine.drawRatio = ratio;
+    engine.rectangles = [[0, 0, Math.round(1536 * ratio), Math.round(864 * ratio)]];
+    engine.choose();
+    return engine.maps[0].chosen.map((patch) => patch.key).sort().join(" ");
+  };
+  const still = keysAt(2);
+  expect(still.length > 0 && still === keysAt(1.25), "a moving camera (1.25 x pixels) chooses other patches than a still one (2 x)");
 }
 
 // levels 3/6/15/30/60/99 m on a 60 km site: a patch that would need over 2 x 2 tiles of a level is never "ready",

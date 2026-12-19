@@ -1,11 +1,20 @@
 // Choosing what to draw: the map is covered by square patches (a quadtree over the base grid). A patch is split in
-// four while its cells look bigger than a pixel, the blurriest first, up to a fixed number of patches. Each patch
-// draws each layer from the level whose cells suit it, so terrain and colours can have different cell sizes.
+// four while its cells look bigger than a screen point, the split that sharpens the most of the picture first, up to
+// a fixed number of tiles. Each patch draws each layer from the level whose cells suit it, so terrain and colours can
+// have different cell sizes.
 //
 // Positions are metres from the base grid's top-left corner: east and south (see camera.js).
 
 import { FIELD_OF_VIEW } from "./camera.js";
 import { TILE_SIZE } from "./store.js";
+
+// hysteresis, so a still or slowly moving camera doesn't make patches flip between levels: a patch split in the last
+// view stays split until its cells look this share of the size that split it...
+const KEEP_SPLIT_SHARE = 0.5;
+// ...and, when the budget runs short, keeps its split ahead of a patch this much more worth splitting
+const KEEP_SPLIT_BONUS = 1.25;
+// a patch seen edge-on still counts this share of its full area (a ground patch is never seen exactly side-on)
+const LEAST_STEEPNESS = 0.02;
 
 /**
  * The level of a layer to draw on a patch of this cell size: the finest level whose cells are at least as large
@@ -102,23 +111,29 @@ export function makePatch(depth, row, col) {
 }
 
 /**
- * Choose the patches to draw for a view: start from the whole base, and split the patch whose cells look biggest
- * on screen, again and again, until every patch's cells are about a pixel or the tile budget is spent. A patch that
- * can't be drawn (it would need more than 2 x 2 tiles of some layer) is split first. Patches outside the view are
- * dropped.
+ * Choose the patches to draw for a view: start from the whole base and split patches until every patch's cells look
+ * about `pixelsPerCell` screen points wide, or the tile budget is spent. The split made first is the one that
+ * sharpens the most of the picture: a patch's blur (screen points per cell) times the screen area it covers, so the
+ * ground near the camera gets its detail before slivers near the horizon. A patch that can't be drawn (it would need
+ * more than 2 x 2 tiles of some layer) is split first. Patches outside the view are dropped. A patch split in the
+ * last view (`heldSplits`) stays split until its cells look half as big as the size that split it, and ranks a
+ * little higher, so the choice doesn't flicker while the camera is still or moving slowly.
  * @param {object} options
  * @param {Patches} options.patches
  * @param {import("./camera.js").Camera} options.camera
  * @param {number} options.aspect the view's width over its height
- * @param {number} options.heightPixels the view's height in pixels
+ * @param {number} options.heightPixels the view's height in screen points (CSS pixels): the unit of the detail
  * @param {[number, number]} options.heightRange the lowest and highest world y the terrain can reach
- * @param {number} [options.pixelsPerCell] split while a cell looks bigger than this many pixels
+ * @param {number} [options.pixelsPerCell] split while a cell looks bigger than this many screen points
  * @param {number|null} [options.forcedCell] split every patch down to this cell size instead (metres; the nearest
  *   first, as far as the budget allows)
  * @param {(patch: object) => boolean} [options.drawable] whether a patch can be drawn at all
  * @param {(patch: object) => number} [options.cost] how many tiles a patch needs
  * @param {number} [options.budget] the most tiles all chosen patches may need together
- * @returns {Array<object>} the patches (each with `error`: its cells' size on screen, pixels)
+ * @param {Set<string>} [options.heldSplits] the keys of the patches split in the last view (its `split`)
+ * @returns {{chosen: Array<object>, split: Set<string>}} the patches to draw (each with `error`: its cells' size on
+ *   screen, in points; `distance`; `area`: the screen area it covers, in square points) and the keys of the patches
+ *   split to reach them (the next view's `heldSplits`)
  */
 export function selectPatches({
   patches,
@@ -131,10 +146,13 @@ export function selectPatches({
   drawable = () => true,
   cost = () => 1,
   budget = 300,
+  heldSplits = new Set(),
 }) {
   const eye = camera.eye();
   const planes = camera.frustumPlanes(aspect);
   const focalPixels = heightPixels / (2 * Math.tan(FIELD_OF_VIEW / 2));
+  const viewArea = heightPixels * heightPixels * aspect;
+  const middleHeight = (heightRange[0] + heightRange[1]) / 2;
   const measure = (patch) => {
     const [east0, south0, east1, south1] = patches.bounds(patch);
     const low = [east0 - eye[0], heightRange[0] - eye[1], south0 - eye[2]];
@@ -145,16 +163,26 @@ export function selectPatches({
     const distance = Math.max(boxDistance(low, high), 1e-6);
     patch.error = (patches.cell(patch.depth) * focalPixels) / distance;
     patch.distance = distance;
+    // the screen area it covers: its side seen from its middle, foreshortened by how steeply the camera looks down on
+    // it, at most the whole view
+    const middle = [(east0 + east1) / 2 - eye[0], middleHeight - eye[1], (south0 + south1) / 2 - eye[2]];
+    const away = Math.max(Math.hypot(...middle), distance);
+    const side = (patches.size(patch.depth) * focalPixels) / away;
+    const steepness = Math.max(Math.abs(middle[1]) / away, LEAST_STEEPNESS);
+    patch.area = Math.min(side * side * steepness, viewArea);
     return patch;
   };
   const root = measure(makePatch(0, 0, 0));
   if (root === null) {
-    return [];
+    return { chosen: [], split: new Set() };
   }
-  // a patch that can't be drawn is split first; then the blurriest (with a forced cell size, the nearest)
+  // a patch that can't be drawn is split first; then the one whose split sharpens the most of the picture (with a
+  // forced cell size, the nearest)
   const priority = (patch) => {
     if (!patch.drawable) return Infinity;
-    return forcedCell === null ? patch.error : 1 / (patch.distance + 1e-9);
+    if (forcedCell !== null) return 1 / (patch.distance + 1e-9);
+    const worth = patch.error * patch.area;
+    return heldSplits.has(patch.key) ? worth * KEEP_SPLIT_BONUS : worth;
   };
   const prepare = (patch) => {
     patch.drawable = drawable(patch);
@@ -164,15 +192,18 @@ export function selectPatches({
   const heap = new MaxHeap(priority);
   heap.push(prepare(root));
   const chosen = [];
+  const split = new Set();
   let spent = root.cost;
   while (heap.size > 0) {
     const patch = heap.pop();
-    const tooCoarse = forcedCell === null ? patch.error > pixelsPerCell : patches.cell(patch.depth) > forcedCell * (1 + 1e-9);
+    const target = heldSplits.has(patch.key) ? pixelsPerCell * KEEP_SPLIT_SHARE : pixelsPerCell;
+    const tooCoarse = forcedCell === null ? patch.error > target : patches.cell(patch.depth) > forcedCell * (1 + 1e-9);
     if ((!patch.drawable || tooCoarse) && patch.depth < patches.maxDepth) {
       const children = patches.children(patch).map(measure).filter((child) => child !== null).map(prepare);
       const after = spent - patch.cost + children.reduce((sum, child) => sum + child.cost, 0);
       if (after <= budget) {
         spent = after;
+        split.add(patch.key);
         for (const child of children) {
           heap.push(child);
         }
@@ -181,7 +212,7 @@ export function selectPatches({
     }
     chosen.push(patch); // one that can't be drawn stays empty: the budget can't afford the detail it needs
   }
-  return chosen;
+  return { chosen, split };
 }
 
 /**
