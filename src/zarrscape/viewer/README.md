@@ -6,7 +6,7 @@ with WebGL2. They ship inside the Python package; `zarrscape.view()` serves them
 Reading and drawing:
 
 - `store.js` reads a store over HTTP: `zarrscape.json`, each shard's index once, then single tiles by byte range.
-- `tiles.js` chooses the patches to draw (a quadtree, about one data cell per screen pixel).
+- `tiles.js` chooses the patches to draw (a quadtree, about one data cell per screen point; the near ground first).
 - `tilepool.js` loads tiles (a few at a time, the most wanted first) and keeps them in a fixed pool of GPU slots.
 - `ground.js` keeps ground tiles on the CPU: the height under the camera and under the cursor.
 - `colours.js` works out how a layer is coloured (one band, RGB, a normalised difference, classes).
