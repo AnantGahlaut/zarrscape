@@ -37,6 +37,7 @@ export class StoreReader {
     this.description = null;
     this.requests = 0;
     this.bytes = 0;
+    this.ranges = false;
   }
 
   /** Read zarrscape.json (never from a cache: a rebuilt store must be seen at once). */
@@ -96,7 +97,9 @@ export class StoreReader {
     }
     const offset = offsetHigh * 2 ** 32 + offsetLow;
     const length = lengthHigh * 2 ** 32 + lengthLow;
-    const response = await this.fetchFunction(this.address(shardPath), {
+    // Chrome reads one range of an address at a time, so each tile gets its own address (the host ignores the extra part)
+    const ownAddress = this.ranges ? `&tile=${offset}` : "";
+    const response = await this.fetchFunction(this.address(shardPath) + ownAddress, {
       headers: { Range: `bytes=${offset}-${offset + length - 1}` },
       signal,
     });
@@ -159,6 +162,10 @@ export class StoreReader {
     if (response.status !== 206 && response.status !== 200) {
       throw new Error(`shard ${shardPath}: HTTP ${response.status}`);
     }
+    if (response.status === 206) {
+      this.ranges = true;
+    }
+
     const buffer = await response.arrayBuffer();
     this.bytes += buffer.byteLength;
     // a server that ignores the range sends the whole shard: the index is still its last bytes
