@@ -584,6 +584,18 @@ function tilesWanted(engine, chosen) {
   expect(colourPlan(coloned, "ratio: nir/red", null).viewName === "ratio: nir/red", "a view name with a colon");
 }
 
+// slow frames (software rendering) leave the tiles time to load: 8 s frames wait 30 s while tiles load, none once they
+// are all in; quick frames hardly wait
+{
+  const due = (frameCost, since, busy, tilesChanged = true) =>
+    Engine.prototype.arrivalsDue.call({ frameCost, tilesChanged, lastFrameAt: 0, tiles: { busy } }, since);
+  expect(!due(8000, 10000, true), "slow frames: drawn again 10 s after an 8 s frame, while tiles load");
+  expect(due(8000, 30000, true), "slow frames: arrived tiles not drawn after 30 s");
+  expect(due(8000, 1, false), "slow frames: not drawn at once though every tile is in");
+  expect(due(16, 64, true) && !due(16, 60, true), "quick frames: arrived tiles wait four frames while others load");
+  expect(!due(16, 1000, false, false), "drawn though no tile came");
+}
+
 if (problems.length) {
   console.error("check_selection FAILED:\n" + problems.join("\n"));
   process.exit(1);

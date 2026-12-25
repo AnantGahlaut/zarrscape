@@ -20,10 +20,11 @@ const SHARPEN_AFTER_MS = 250; // ...and sharp again this long after it stops
 // each (1 cm up close, a 1,000 km horizon), and nothing writes its own depth, so the GPU skips hidden pixels
 const DEPTH_SLICE_RATIO = 1000;
 const POOL_SHARE_FOR_CHOSEN = 0.55; // the chosen patches' tiles fill at most this share of the pool (fallbacks too)
-// a frame for arriving tiles alone (not for a moved camera) waits this many times the last frame's cost, so slow
-// drawing (software rendering) leaves time for the tiles to arrive; on a GPU that is a few hundredths of a second
+// while tiles are loading, a frame for arrived tiles alone (not for a moved camera) waits this many times the last
+// frame's cost: slow drawing (software rendering) holds the page up, and drawing too often then starves the loading
+// until tiles pass their time limit; on a GPU that is a few hundredths of a second
 const ARRIVAL_FRAME_SPACING = 4;
-const ARRIVAL_FRAME_WAIT_MOST_MS = 2000;
+const ARRIVAL_FRAME_WAIT_MOST_MS = 30000;
 
 /** Everything needed to show one store. */
 export class Engine {
@@ -222,10 +223,11 @@ export class Engine {
     return true;
   }
 
-  /** Whether arrived tiles should be drawn now: some came, and the last frame was long enough ago. */
+  /** Whether arrived tiles should be drawn now: some came, and none is loading or the last frame was long enough ago. */
   arrivalsDue(now) {
+    if (!this.tilesChanged) return false;
     const wait = Math.min(ARRIVAL_FRAME_WAIT_MOST_MS, this.frameCost * ARRIVAL_FRAME_SPACING);
-    return this.tilesChanged && now - this.lastFrameAt >= wait;
+    return !this.tiles.busy || now - this.lastFrameAt >= wait;
   }
 
   /** Size the drawing buffer to the canvas (fewer pixels while the camera moves); its width and height. */

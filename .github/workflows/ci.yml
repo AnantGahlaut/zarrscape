@@ -72,6 +72,11 @@ jobs:
         run: python -m pytest -m "not slow" --cov=zarrscape --cov-report=term-missing --cov-fail-under=90
 
   viewer:
+    # one job per check: a failure names its check, and only that one needs running again
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [engine, interface, pictures, selection, store_reader]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -92,16 +97,13 @@ jobs:
           for module in src/zarrscape/viewer/**/*.js; do
             node --check "$module"
           done
-      - name: headless viewer checks
+      - name: every check has a job
         shell: bash
+        run: test "$(ls tests/viewer/check_*.js | wc -l)" -eq "${{ strategy.job-total }}"
+      - name: headless viewer check
         env:
           CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
-        run: |
-          shopt -s nullglob
-          for check in tests/viewer/check_*.js; do
-            echo "== $check"
-            node "$check"
-          done
+        run: node "tests/viewer/check_${{ matrix.check }}.js"
 
   package:
     strategy:
