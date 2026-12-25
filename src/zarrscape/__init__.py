@@ -6,7 +6,7 @@ The public names: :class:`Grid`, :class:`Store`, :func:`view`, :func:`publish`, 
 examples in :mod:`zarrscape.examples`.
 """
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.0"
 
 from zarrscape.grid import Grid  # noqa: E402  (after the version, which the grid doesn't need)
 from zarrscape.publishing import publish  # noqa: E402
