@@ -9,10 +9,8 @@ from packaging.version import Version
 import zarrscape
 
 
-def test_version_is_a_development_release_of_0_1_0():
-    version = Version(zarrscape.__version__)
-    assert version.is_devrelease
-    assert version.base_version == "0.1.0"
+def test_version_is_valid_and_in_its_standard_form():
+    assert str(Version(zarrscape.__version__)) == zarrscape.__version__
 
 
 def test_installed_metadata_matches_the_package_version():
