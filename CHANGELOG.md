@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-24
+
 An early release: the store format may still change in 0.2, and stores then have to be built again from their sources.
 
 ### Added
