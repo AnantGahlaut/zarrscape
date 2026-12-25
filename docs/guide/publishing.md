@@ -1,5 +1,8 @@
 # Publishing
 
+**Experimental:** the options and the folder's layout may change in 0.2. A folder you have published keeps working: it
+holds its own copy of the viewer.
+
 ```python
 zs.publish(store, "site_web", layer="snow@2021-03-15")
 ```

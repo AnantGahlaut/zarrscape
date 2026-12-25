@@ -25,7 +25,11 @@ zs.view(store)  # opens in an app window
   whatever the size, and resume where they stopped.
 - **View** it in 3D. The base is the terrain and any layer is draped on it; up to four linked maps share one
   camera; tap a cell for its exact value, latitude and longitude.
-- **Publish** it as a folder of plain files for GitHub Pages, S3 or any web server: no server code, no tile server.
+- **Publish** it (experimental) as a folder of plain files for GitHub Pages, S3 or any web server: no server code, no
+  tile server.
+
+zarrscape is an early release: the store format and publishing may still change in 0.2, and a store then has to be
+built again from its sources, so keep them.
 
 ## Where to go next
 

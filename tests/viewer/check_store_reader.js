@@ -6,6 +6,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { gzipSync } from "node:zlib";
 import { StoreReader } from "../../src/zarrscape/viewer/store.js";
 
 const PYTHON = process.env.PYTHON || (existsSync(".venv/Scripts/python.exe") ? ".venv/Scripts/python.exe" : "python");
@@ -21,6 +22,31 @@ function summary(codes) {
     if (code === -32768) noData += 1;
   }
   return { sum, no_data: noData, cells: [codes[0], codes[17 * 256 + 200], codes[255 * 256 + 255]] };
+}
+
+/** The addresses asked for as two tiles of one shard are read from a host that answers byte ranges, or doesn't. */
+async function tileAddresses(answersRanges) {
+  const tile = gzipSync(new Uint8Array(256 * 256 * 2));
+  const index = new DataView(new ArrayBuffer(2 * 2 * 16 + 4)); // 2 x 2 tiles, then the checksum
+  for (let number = 0; number < 4; number++) {
+    index.setBigUint64(number * 16, BigInt(number * tile.length), true);
+    index.setBigUint64(number * 16 + 8, BigInt(tile.length), true);
+  }
+  const shard = Buffer.concat([tile, tile, tile, tile, new Uint8Array(index.buffer)]);
+  const addresses = [];
+  const fetchFunction = async (url, { headers }) => {
+    addresses.push(url);
+    if (!answersRanges) return new Response(shard);
+    const [, first, last] = headers.Range.match(/^bytes=(\d*)-(\d+)$/);
+    const part = first === "" ? shard.subarray(-Number(last)) : shard.subarray(Number(first), Number(last) + 1);
+    return new Response(part, { status: 206 });
+  };
+  const reader = new StoreReader("http://host/site.zarr", { fetchFunction });
+  reader.description = { build: "1" };
+  const level = { path: "base/0", tiles_per_shard: 2 };
+  await reader.tile(level, 0, 0);
+  await reader.tile(level, 0, 1);
+  return addresses.slice(1); // after the index
 }
 
 async function main() {
@@ -70,6 +96,13 @@ async function main() {
       }
     }
     if (plain.shardIndexes.size > 2) problems.push(`${plain.shardIndexes.size} shard indexes kept, not at most 2`);
+
+    // two tiles of one shard: each has its own address on a host with byte ranges (Chrome reads one range of an address
+    // at a time), the same one on a host without (it sends the whole shard, which the browser can then keep)
+    const own = await tileAddresses(true);
+    if (own.length !== 2 || own[0] === own[1]) problems.push(`with byte ranges, two tiles of a shard share an address: ${own.join(", ")}`);
+    const shared = await tileAddresses(false);
+    if (shared.length !== 2 || shared[0] !== shared[1]) problems.push(`without byte ranges, two tiles of a shard have their own addresses: ${shared.join(", ")}`);
 
     // a precise copy of int64 values reads exactly (as BigInt), as Python reads it
     const exact = new StoreReader(store);

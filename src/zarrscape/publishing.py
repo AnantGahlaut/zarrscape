@@ -47,6 +47,8 @@ def publish(
 ) -> Path:
     """Write a folder that shows a store when any static web host serves it.
 
+    Experimental: the options and the folder's layout may change in 0.2.
+
     The folder gets the viewer, a copy of the store (unless ``store_url`` links to one hosted elsewhere) and
     ``zarrscape-page.json``. Other files already in the folder (a ``.git`` folder, a README, ``CNAME``) are left as
     they are, so a GitHub Pages checkout can be published into.

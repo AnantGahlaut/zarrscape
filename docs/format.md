@@ -7,6 +7,9 @@ whose arrays use the sharding codec. Any Zarr v3 reader (zarr-python 3, xarray) 
 This page is enough to read a store without zarrscape; the code under [Reading a tile by hand](#reading-a-tile-by-hand)
 is run by the package's tests against a real store.
 
+The format may still change before 1.0. zarrscape opens only stores of its own format version; after a change, a store is
+built again from its sources.
+
 ## Layout
 
 ```

@@ -12,7 +12,11 @@ very large site opens quickly and zooms down to its finest cells.
   bounded memory, and resume where they stopped.
 - **View** it in 3D: the base is the terrain, any layer is draped on it. Up to four linked maps share one camera.
   Tap a cell for its exact value, latitude and longitude.
-- **Publish** it as a folder of plain files for GitHub Pages, S3 or any web server. No server code, no tile server.
+- **Publish** it (experimental) as a folder of plain files for GitHub Pages, S3 or any web server. No server code, no
+  tile server.
+
+**This is an early release.** The store format and `zs.publish` may still change in 0.2, and a store then has to be
+built again from its sources, so keep them.
 
 ## Install
 

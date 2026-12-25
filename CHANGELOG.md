@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+An early release: the store format may still change in 0.2, and stores then have to be built again from their sources.
+
 ### Added
 
 - **Stores.** `zs.Store.create` builds a store's base map from any file GDAL reads, an xarray `DataArray`, a Zarr
@@ -24,8 +26,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   latitude and longitude, pinned to its place. Shadings soft, strong, flat and sun.
 - `zs.view` shows a store (local folder or URL) in an app window, a browser tab or a Jupyter notebook, with what is
   shown chosen in code; `zs.serve` runs the local server alone.
-- `zs.publish` writes a folder that any static host serves (GitHub Pages, S3, a plain web server), with the store
-  copied or linked by URL.
+- `zs.publish` (experimental: its options and the folder's layout may change in 0.2) writes a folder that any static
+  host serves (GitHub Pages, S3, a plain web server), with the store copied or linked by URL.
 - The `zarrscape` command: `view`, `publish`, `demo`, `describe`, `validate`.
 - `zarrscape.examples`: a synthetic site (no download) and Banner Summit, Idaho, from public LiDAR and satellite
   images.
